@@ -1,11 +1,12 @@
 import { Router, type RequestHandler, type Response } from "express";
 import mongoose, { Types, type HydratedDocument } from "mongoose";
-import { REQUEST_STATUS, ROLES } from "../constants";
-import { requireAuth } from "../middleware/auth";
+import { NOTIFICATION_TYPES, REQUEST_STATUS, ROLES, TIME_SLOTS } from "../constants";
+import { requireAuth, type AuthContext } from "../middleware/auth";
 import { requireRole } from "../middleware/requireRole";
 import { CollectionRequest } from "../models/CollectionRequest";
 import { User, type IUser } from "../models/User";
 import { escapeRegex, getPagination, getTotalPages } from "../utils/pagination";
+import { notify } from "../utils/notify";
 
 const NAME_MAX = 100;
 const EMAIL_MAX = 254;
@@ -441,4 +442,514 @@ adminOperatorRoutes.delete("/:id", loadOperator, async (_req, res) => {
   await operator.deleteOne();
 
   res.json({ success: true, message: "Operator deleted successfully." });
+});
+
+// ---------- Operator: assigned request workflow ----------
+export const operatorRequestRoutes = Router();
+
+operatorRequestRoutes.use(requireAuth, requireRole(ROLES.OPERATOR));
+
+const ACTUAL_WEIGHT_MAX = 10000;
+const COLLECTION_NOTES_MAX = 500;
+
+function padTwo(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+function roundWeight(value: number): number {
+  return Math.round((value + Number.EPSILON) * 1000) / 1000;
+}
+
+function parseDateOnly(value: unknown): Date | null {
+  if (typeof value !== "string") return null;
+  const dateString = value.trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateString);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return date;
+}
+
+function todayDateString(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${padTwo(now.getMonth() + 1)}-${padTwo(now.getDate())}`;
+}
+
+function isValidCloudinaryImageUrl(value: string): boolean {
+  if (value.length > 500) return false;
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME ?? "";
+  if (!cloudName) return false;
+
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === "https:" &&
+      url.hostname === "res.cloudinary.com" &&
+      url.pathname.startsWith(`/${cloudName}/image/upload/`)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function sendOperatorValidationError(
+  res: Response,
+  errors: Record<string, string>
+): void {
+  res.status(400).json({
+    success: false,
+    message: "Please fix the highlighted fields.",
+    errors,
+  });
+}
+
+operatorRequestRoutes.get("/", async (req, res) => {
+  const auth = res.locals.auth as AuthContext;
+  const query = req.query as Record<string, unknown>;
+  const { page, limit, skip } = getPagination(query);
+  const search = typeof query.search === "string" ? query.search.trim() : "";
+  const status = typeof query.status === "string" ? query.status : "all";
+  const sort = typeof query.sort === "string" ? query.sort : "newest";
+  const filter: Record<string, unknown> = {
+    assignedOperator: auth.user._id,
+  };
+
+  if (search) {
+    const pattern = new RegExp(escapeRegex(search), "i");
+    const customers = await User.find({
+      role: ROLES.CUSTOMER,
+      name: pattern,
+    }).select("_id").lean();
+    filter.$or = [
+      { requestNumber: pattern },
+      { customer: { $in: customers.map((customer) => customer._id) } },
+    ];
+  }
+
+  if (
+    (Object.values(REQUEST_STATUS) as readonly string[]).includes(status)
+  ) {
+    filter.status = status;
+  }
+
+  const sortOption: Record<string, 1 | -1> =
+    sort === "oldest" ? { createdAt: 1 } : { createdAt: -1 };
+
+  const [requests, total] = await Promise.all([
+    CollectionRequest.find(filter)
+      .sort(sortOption)
+      .skip(skip)
+      .limit(limit)
+      .populate("customer", "name email phone")
+      .lean(),
+    CollectionRequest.countDocuments(filter),
+  ]);
+
+  res.json({
+    success: true,
+    requests: requests.map((request) => {
+      const customer = request.customer as unknown as {
+        name?: string;
+        email?: string;
+        phone?: string;
+      } | null;
+      const hasActualWeight = request.categories.some(
+        (item) => item.actualWeight !== undefined && item.actualWeight !== null
+      );
+
+      return {
+        _id: String(request._id),
+        requestNumber: request.requestNumber,
+        status: request.status,
+        paymentStatus: request.paymentStatus,
+        areaName: request.areaName,
+        pickupAddress: request.pickupAddress,
+        preferredDate: request.preferredDate,
+        preferredTimeSlot: request.preferredTimeSlot,
+        scheduledDate: request.scheduledDate ?? null,
+        scheduledTimeSlot: request.scheduledTimeSlot ?? "",
+        estimatedFee: request.estimatedFee,
+        finalFee: request.finalFee ?? null,
+        createdAt: request.createdAt,
+        customer: customer
+          ? {
+              name: customer.name ?? "",
+              email: customer.email ?? "",
+              phone: customer.phone ?? "",
+            }
+          : null,
+        totalEstimatedWeight: roundWeight(
+          request.categories.reduce((sum, item) => sum + item.estimatedWeight, 0)
+        ),
+        totalActualWeight: hasActualWeight
+          ? roundWeight(
+              request.categories.reduce(
+                (sum, item) => sum + (item.actualWeight ?? 0),
+                0
+              )
+            )
+          : null,
+      };
+    }),
+    pagination: { page, limit, total, totalPages: getTotalPages(total, limit) },
+  });
+});
+
+operatorRequestRoutes.get("/:id", async (req, res) => {
+  const auth = res.locals.auth as AuthContext;
+  const id = req.params.id;
+  if (!id || !mongoose.isValidObjectId(id)) {
+    res.status(400).json({ success: false, message: "Invalid request id." });
+    return;
+  }
+
+  const request = await CollectionRequest.findOne({
+    _id: id,
+    assignedOperator: auth.user._id,
+  })
+    .populate("customer", "name email phone")
+    .lean();
+
+  if (!request) {
+    res.status(404).json({ success: false, message: "Assigned request not found." });
+    return;
+  }
+
+  const customer = request.customer as unknown as {
+    name?: string;
+    email?: string;
+    phone?: string;
+  } | null;
+
+  res.json({
+    success: true,
+    request: {
+      _id: String(request._id),
+      requestNumber: request.requestNumber,
+      status: request.status,
+      paymentStatus: request.paymentStatus,
+      estimatedFee: request.estimatedFee,
+      finalFee: request.finalFee ?? null,
+      areaName: request.areaName,
+      pickupAddress: request.pickupAddress,
+      preferredDate: request.preferredDate,
+      preferredTimeSlot: request.preferredTimeSlot,
+      instructions: request.instructions ?? "",
+      categories: request.categories.map((item) => ({
+        category: String(item.category),
+        name: item.name,
+        image: item.image ?? "",
+        unitPrice: item.unitPrice,
+        estimatedWeight: item.estimatedWeight,
+        actualWeight: item.actualWeight ?? null,
+        description: item.description ?? "",
+        wasteImage: item.wasteImage ?? "",
+        notes: item.notes ?? "",
+      })),
+      estimatedTotalWeight: roundWeight(
+        request.categories.reduce((sum, item) => sum + item.estimatedWeight, 0)
+      ),
+      actualTotalWeight: request.categories.some(
+        (item) => item.actualWeight !== undefined
+      )
+        ? roundWeight(
+            request.categories.reduce(
+              (sum, item) => sum + (item.actualWeight ?? 0),
+              0
+            )
+          )
+        : null,
+      scheduledDate: request.scheduledDate ?? null,
+      scheduledTimeSlot: request.scheduledTimeSlot ?? "",
+      collectionDate: request.collectionDate ?? null,
+      collectionProofImage: request.collectionProofImage ?? "",
+      collectionNotes: request.collectionNotes ?? "",
+      statusHistory: request.statusHistory.map((item) => ({
+        status: item.status,
+        changedAt: item.changedAt,
+        note: item.note ?? "",
+      })),
+      customer: customer
+        ? {
+            name: customer.name ?? "",
+            email: customer.email ?? "",
+            phone: customer.phone ?? "",
+          }
+        : null,
+      createdAt: request.createdAt,
+      updatedAt: request.updatedAt,
+    },
+  });
+});
+
+operatorRequestRoutes.patch("/:id/schedule", async (req, res) => {
+  const auth = res.locals.auth as AuthContext;
+  const id = req.params.id;
+  if (!id || !mongoose.isValidObjectId(id)) {
+    res.status(400).json({ success: false, message: "Invalid request id." });
+    return;
+  }
+
+  const body = req.body && typeof req.body === "object"
+    ? (req.body as Record<string, unknown>)
+    : {};
+  const scheduledDate = parseDateOnly(body.scheduledDate);
+  const scheduledTimeSlot =
+    typeof body.scheduledTimeSlot === "string"
+      ? body.scheduledTimeSlot.trim()
+      : "";
+  const errors: Record<string, string> = {};
+
+  if (!scheduledDate) {
+    errors.scheduledDate = "Select a valid confirmed pickup date.";
+  } else if (body.scheduledDate !== todayDateString() &&
+    scheduledDate.getTime() < Date.parse(`${todayDateString()}T00:00:00.000Z`)) {
+    errors.scheduledDate = "Confirmed pickup date cannot be in the past.";
+  }
+  if (!(TIME_SLOTS as readonly string[]).includes(scheduledTimeSlot)) {
+    errors.scheduledTimeSlot = "Select an approved pickup time slot.";
+  }
+  if (Object.keys(errors).length > 0) {
+    sendOperatorValidationError(res, errors);
+    return;
+  }
+
+  const request = await CollectionRequest.findOneAndUpdate(
+    {
+      _id: id,
+      assignedOperator: auth.user._id,
+      status: REQUEST_STATUS.APPROVED,
+    },
+    {
+      $set: {
+        status: REQUEST_STATUS.SCHEDULED,
+        scheduledDate,
+        scheduledTimeSlot,
+      },
+      $push: {
+        statusHistory: {
+          status: REQUEST_STATUS.SCHEDULED,
+          changedAt: new Date(),
+          note: `Pickup scheduled for ${String(body.scheduledDate).trim()} (${scheduledTimeSlot}).`,
+        },
+      },
+    },
+    { new: true }
+  );
+
+  if (!request) {
+    res.status(409).json({
+      success: false,
+      message: "This request could not be scheduled. It must be APPROVED and assigned to you.",
+    });
+    return;
+  }
+
+  await notify({
+    userId: request.customer,
+    type: NOTIFICATION_TYPES.SCHEDULED,
+    title: "Pickup scheduled",
+    message: `Your request ${request.requestNumber} is scheduled for ${String(body.scheduledDate).trim()} at ${scheduledTimeSlot}.`,
+    requestId: request._id,
+  });
+
+  res.json({
+    success: true,
+    message: "Pickup scheduled successfully.",
+    request: {
+      _id: String(request._id),
+      requestNumber: request.requestNumber,
+      status: request.status,
+      scheduledDate: request.scheduledDate,
+      scheduledTimeSlot: request.scheduledTimeSlot,
+    },
+  });
+});
+
+operatorRequestRoutes.patch("/:id/collect", async (req, res) => {
+  const auth = res.locals.auth as AuthContext;
+  const id = req.params.id;
+  if (!id || !mongoose.isValidObjectId(id)) {
+    res.status(400).json({ success: false, message: "Invalid request id." });
+    return;
+  }
+
+  const request = await CollectionRequest.findOne({
+    _id: id,
+    assignedOperator: auth.user._id,
+  });
+  if (!request) {
+    res.status(404).json({ success: false, message: "Assigned request not found." });
+    return;
+  }
+  if (request.status !== REQUEST_STATUS.SCHEDULED) {
+    res.status(409).json({
+      success: false,
+      message: "This request must be SCHEDULED before waste collection is recorded.",
+    });
+    return;
+  }
+
+  const body = req.body && typeof req.body === "object"
+    ? (req.body as Record<string, unknown>)
+    : {};
+  const collectionDate = parseDateOnly(body.collectionDate);
+  const errors: Record<string, string> = {};
+  if (!collectionDate) {
+    errors.collectionDate = "Select a valid collection date.";
+  }
+
+  const rawCategories = Array.isArray(body.categories) ? body.categories : null;
+  if (!rawCategories) {
+    errors.categories = "Actual weights are required for every selected category.";
+  }
+
+  const updatedCategories = [...request.categories];
+  const seenCategoryIds = new Set<string>();
+
+  if (rawCategories) {
+    for (const rawItem of rawCategories) {
+      if (!rawItem || typeof rawItem !== "object") {
+        errors.categories = "Actual weights are required for every selected category.";
+        break;
+      }
+      const item = rawItem as Record<string, unknown>;
+      const categoryId = typeof item.categoryId === "string"
+        ? item.categoryId.trim()
+        : "";
+      if (!mongoose.isValidObjectId(categoryId) || seenCategoryIds.has(categoryId)) {
+        errors.categories = "Each selected category must be included once.";
+        break;
+      }
+      seenCategoryIds.add(categoryId);
+
+      const weight = typeof item.actualWeight === "number"
+        ? item.actualWeight
+        : typeof item.actualWeight === "string" && item.actualWeight.trim()
+          ? Number(item.actualWeight)
+          : NaN;
+      if (!Number.isFinite(weight) || weight <= 0 || weight > ACTUAL_WEIGHT_MAX) {
+        errors.categories = `Actual weight must be greater than 0 and ${ACTUAL_WEIGHT_MAX} kg or less for every category.`;
+        break;
+      }
+
+      const categoryIndex = updatedCategories.findIndex(
+        (category) => String(category.category) === categoryId
+      );
+      if (categoryIndex === -1) {
+        errors.categories = "One or more categories do not belong to this request.";
+        break;
+      }
+      const categoryToUpdate = updatedCategories[categoryIndex];
+      if (!categoryToUpdate) {
+        errors.categories = "One or more categories do not belong to this request.";
+        break;
+      }
+      categoryToUpdate.actualWeight = roundWeight(weight);
+    }
+  }
+
+  if (
+    rawCategories &&
+    seenCategoryIds.size !== request.categories.length
+  ) {
+    errors.categories = "Actual weights are required for every selected category.";
+  }
+
+  let collectionNotes: string | undefined;
+  if (body.collectionNotes !== undefined && body.collectionNotes !== null) {
+    if (typeof body.collectionNotes !== "string") {
+      errors.collectionNotes = "Collection notes must be text.";
+    } else {
+      const trimmedNotes = body.collectionNotes.trim();
+      if (trimmedNotes.length > COLLECTION_NOTES_MAX) {
+        errors.collectionNotes =
+          `Collection notes must be ${COLLECTION_NOTES_MAX} characters or less.`;
+      } else if (trimmedNotes) {
+        collectionNotes = trimmedNotes;
+      }
+    }
+  }
+
+  let collectionProofImage: string | undefined;
+  if (
+    body.collectionProofImage !== undefined &&
+    body.collectionProofImage !== null &&
+    body.collectionProofImage !== ""
+  ) {
+    if (
+      typeof body.collectionProofImage !== "string" ||
+      !isValidCloudinaryImageUrl(body.collectionProofImage.trim())
+    ) {
+      errors.collectionProofImage =
+        "Collection proof image must be uploaded through the platform.";
+    } else {
+      collectionProofImage = body.collectionProofImage.trim();
+    }
+  }
+
+  if (Object.keys(errors).length > 0) {
+    sendOperatorValidationError(res, errors);
+    return;
+  }
+
+  const updated = await CollectionRequest.findOneAndUpdate(
+    {
+      _id: id,
+      assignedOperator: auth.user._id,
+      status: REQUEST_STATUS.SCHEDULED,
+    },
+    {
+      $set: {
+        categories: updatedCategories,
+        status: REQUEST_STATUS.COLLECTED,
+        collectionDate,
+        ...(collectionProofImage ? { collectionProofImage } : {}),
+        ...(collectionNotes ? { collectionNotes } : {}),
+      },
+      $push: {
+        statusHistory: {
+          status: REQUEST_STATUS.COLLECTED,
+          changedAt: new Date(),
+          note: "Actual waste weights and collection details were recorded.",
+        },
+      },
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    res.status(409).json({
+      success: false,
+      message: "The collection record could not be saved because the request state changed.",
+    });
+    return;
+  }
+
+  res.json({
+    success: true,
+    message: "Waste collection recorded successfully.",
+    request: {
+      _id: String(updated._id),
+      requestNumber: updated.requestNumber,
+      status: updated.status,
+      collectionDate: updated.collectionDate,
+      actualTotalWeight: roundWeight(
+        updated.categories.reduce(
+          (sum, item) => sum + (item.actualWeight ?? 0),
+          0
+        )
+      ),
+    },
+  });
 });
