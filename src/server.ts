@@ -15,18 +15,64 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 const frontendUrl = process.env.FRONTEND_URL ?? "http://localhost:3000";
 
+function redactMongoUri(message: string): string {
+  return message.replace(/mongodb(?:\+srv)?:\/\/[^\s]+/gi, "[REDACTED_MONGODB_URI]");
+}
+
+function getMongoNodeErrors(error: unknown): string[] {
+  if (!error || typeof error !== "object" || !("reason" in error)) return [];
+  const reason = error.reason;
+  if (!reason || typeof reason !== "object" || !("servers" in reason)) return [];
+
+  const servers = reason.servers;
+  if (!(servers instanceof Map)) return [];
+
+  return Array.from(servers.entries(), ([address, description]) => {
+    if (
+      !description ||
+      typeof description !== "object" ||
+      !("error" in description) ||
+      !(description.error instanceof Error)
+    ) {
+      return `${String(address)}: no node error details`;
+    }
+
+    const nodeError = description.error;
+    const code =
+      "code" in nodeError && (typeof nodeError.code === "string" || typeof nodeError.code === "number")
+        ? ` [${nodeError.code}]`
+        : "";
+    return `${String(address)}: ${nodeError.name}${code}: ${redactMongoUri(nodeError.message)}`;
+  });
+}
+
 app.use(cors({ origin: frontendUrl, credentials: true }));
 app.use(express.json());
-
-void connectDB().catch((error: unknown) => {
-  console.error("MongoDB connection failed:", error);
-});
 
 app.get("/", (_req, res) => {
   res.json({
     success: true,
     message: "SWCRP Backend API is running!",
   });
+});
+
+app.use("/api", async (_req, res, next) => {
+  try {
+    await connectDB();
+    next();
+  } catch (error) {
+    const message =
+      error instanceof Error ? redactMongoUri(error.message) : "Unknown MongoDB connection error";
+    console.error("MongoDB connection failed:", message);
+    const nodeErrors = getMongoNodeErrors(error);
+    if (nodeErrors.length > 0) {
+      console.error("MongoDB node connection errors:", nodeErrors);
+    }
+    res.status(503).json({
+      success: false,
+      message: "Database connection is unavailable. Please try again later.",
+    });
+  }
 });
 
 app.get("/api/me", requireAuth, (_req, res) => {
