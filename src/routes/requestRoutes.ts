@@ -1,11 +1,15 @@
-import { Router, type Response } from "express";
+import { Router, type RequestHandler, type Response } from "express";
 import mongoose, { type HydratedDocument } from "mongoose";
 import {
+  CANCELLABLE_STATUSES,
   NOTIFICATION_TYPES,
   PAYMENT_STATUS,
+  PROCESSING_STATUS,
   REQUEST_STATUS,
+  REQUEST_STATUS_VALUES,
   ROLES,
   TIME_SLOTS,
+  type RequestStatus,
 } from "../constants";
 import { requireAuth, type AuthContext } from "../middleware/auth";
 import { requireRole } from "../middleware/requireRole";
@@ -16,9 +20,12 @@ import {
   type ICollectionRequest,
   type IRequestCategory,
 } from "../models/CollectionRequest";
+import { RecyclingRecord } from "../models/RecyclingRecord";
+import "../models/RecyclingCenter";
 import { User } from "../models/User";
 import { generateRequestNumber } from "../utils/generateRequestNumber";
 import { notify } from "../utils/notify";
+import { escapeRegex, getPagination, getTotalPages } from "../utils/pagination";
 
 const PICKUP_ADDRESS_MAX = 300;
 const CATEGORY_DESCRIPTION_MAX = 500;
@@ -86,6 +93,10 @@ function isValidCloudinaryImageUrl(value: string): boolean {
 
 function padTwo(value: number): string {
   return String(value).padStart(2, "0");
+}
+
+function roundWeight(value: number): number {
+  return Math.round((value + Number.EPSILON) * 1000) / 1000;
 }
 
 function todayDateString(): string {
@@ -292,7 +303,264 @@ function serializeRequest(request: HydratedDocument<ICollectionRequest>) {
 
 export const requestRoutes = Router();
 
-requestRoutes.post("/", requireAuth, requireRole(ROLES.CUSTOMER), async (req, res) => {
+// Every customer request endpoint needs an authenticated, active customer.
+requestRoutes.use(requireAuth, requireRole(ROLES.CUSTOMER));
+
+const loadOwnedRequest: RequestHandler = async (req, res, next) => {
+  const id = req.params.id;
+  if (!id || !mongoose.isValidObjectId(id)) {
+    res.status(400).json({ success: false, message: "Invalid request id." });
+    return;
+  }
+
+  const auth = res.locals.auth as AuthContext;
+  // Filtering by customer makes another customer's request indistinguishable
+  // from a missing request (404) and enforces ownership on every detail/cancel.
+  const request = await CollectionRequest.findOne({
+    _id: id,
+    customer: auth.user._id,
+  });
+  if (!request) {
+    res.status(404).json({ success: false, message: "Request not found." });
+    return;
+  }
+
+  res.locals.request = request;
+  next();
+};
+
+requestRoutes.get("/", async (req, res) => {
+  const auth = res.locals.auth as AuthContext;
+  const query = req.query as Record<string, unknown>;
+  const { page, limit, skip } = getPagination(query);
+  const search = typeof query.search === "string" ? query.search.trim() : "";
+  const rawStatus = typeof query.status === "string" ? query.status.trim() : "all";
+  const status = rawStatus || "all";
+  const sort = typeof query.sort === "string" ? query.sort : "newest";
+
+  if (status !== "all" && !REQUEST_STATUS_VALUES.includes(status as RequestStatus)) {
+    res.status(400).json({ success: false, message: "Select a valid request status." });
+    return;
+  }
+
+  const filter: Record<string, unknown> = { customer: auth.user._id };
+  if (search) filter.requestNumber = new RegExp(escapeRegex(search), "i");
+  if (status !== "all") filter.status = status;
+
+  const sortOptions: Record<string, Record<string, 1 | -1>> = {
+    newest: { createdAt: -1 },
+    oldest: { createdAt: 1 },
+  };
+  const sortOption = sortOptions[sort] ?? { createdAt: -1 };
+
+  const [requests, total] = await Promise.all([
+    CollectionRequest.find(filter).sort(sortOption).skip(skip).limit(limit).lean(),
+    CollectionRequest.countDocuments(filter),
+  ]);
+
+  res.json({
+    success: true,
+    requests: requests.map((request) => {
+      const hasActualWeight = request.categories.some(
+        (item) => item.actualWeight !== undefined && item.actualWeight !== null
+      );
+
+      return {
+        _id: String(request._id),
+        requestNumber: request.requestNumber,
+        status: request.status,
+        paymentStatus: request.paymentStatus,
+        areaName: request.areaName,
+        preferredDate: request.preferredDate,
+        preferredTimeSlot: request.preferredTimeSlot,
+        scheduledDate: request.scheduledDate ?? null,
+        scheduledTimeSlot: request.scheduledTimeSlot ?? "",
+        estimatedFee: request.estimatedFee,
+        finalFee: request.finalFee ?? null,
+        categories: request.categories.map((item) => ({
+          category: String(item.category),
+          name: item.name,
+        })),
+        totalEstimatedWeight: roundWeight(
+          request.categories.reduce((sum, item) => sum + item.estimatedWeight, 0)
+        ),
+        totalActualWeight: hasActualWeight
+          ? roundWeight(
+              request.categories.reduce(
+                (sum, item) => sum + (item.actualWeight ?? 0),
+                0
+              )
+            )
+          : null,
+        createdAt: request.createdAt,
+      };
+    }),
+    pagination: { page, limit, total, totalPages: getTotalPages(total, limit) },
+  });
+});
+
+requestRoutes.get("/:id", loadOwnedRequest, async (_req, res) => {
+  const request = res.locals.request as HydratedDocument<ICollectionRequest>;
+
+  const [operator, recyclingRecords] = await Promise.all([
+    request.assignedOperator
+      ? User.findById(request.assignedOperator).select("name email phone").lean()
+      : Promise.resolve(null),
+    RecyclingRecord.find({ request: request._id })
+      .populate("recyclingCenter", "name")
+      .sort({ createdAt: 1 })
+      .lean(),
+  ]);
+
+  const categoryNameById = new Map(
+    request.categories.map((item) => [String(item.category), item.name])
+  );
+  const records = recyclingRecords.map((record) => {
+    const center = record.recyclingCenter as unknown as { name?: string } | null;
+    return {
+      _id: String(record._id),
+      category: String(record.category),
+      categoryName: categoryNameById.get(String(record.category)) ?? "Unknown category",
+      actualWeight: record.actualWeight,
+      recyclableWeight: record.recyclableWeight,
+      nonRecyclableWeight: record.nonRecyclableWeight,
+      recyclingCenter: center?.name ?? "",
+      notes: record.notes ?? "",
+      processingStatus: record.processingStatus,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+    };
+  });
+
+  const hasActualWeight = request.categories.some(
+    (item) => item.actualWeight !== undefined && item.actualWeight !== null
+  );
+
+  res.json({
+    success: true,
+    request: {
+      _id: String(request._id),
+      requestNumber: request.requestNumber,
+      status: request.status,
+      paymentStatus: request.paymentStatus,
+      estimatedFee: request.estimatedFee,
+      finalFee: request.finalFee ?? null,
+      areaName: request.areaName,
+      pickupAddress: request.pickupAddress,
+      preferredDate: request.preferredDate,
+      preferredTimeSlot: request.preferredTimeSlot,
+      instructions: request.instructions ?? "",
+      categories: request.categories.map((item) => ({
+        category: String(item.category),
+        name: item.name,
+        image: item.image ?? "",
+        unitPrice: item.unitPrice,
+        estimatedWeight: item.estimatedWeight,
+        actualWeight: item.actualWeight ?? null,
+        description: item.description ?? "",
+        wasteImage: item.wasteImage ?? "",
+        notes: item.notes ?? "",
+      })),
+      estimatedTotalWeight: roundWeight(
+        request.categories.reduce((sum, item) => sum + item.estimatedWeight, 0)
+      ),
+      actualTotalWeight: hasActualWeight
+        ? roundWeight(
+            request.categories.reduce(
+              (sum, item) => sum + (item.actualWeight ?? 0),
+              0
+            )
+          )
+        : null,
+      assignedOperator: operator
+        ? {
+            _id: String(operator._id),
+            name: operator.name,
+            email: operator.email,
+            phone: operator.phone ?? "",
+          }
+        : null,
+      scheduledDate: request.scheduledDate ?? null,
+      scheduledTimeSlot: request.scheduledTimeSlot ?? "",
+      collectionDate: request.collectionDate ?? null,
+      collectionProofImage: request.collectionProofImage ?? "",
+      collectionNotes: request.collectionNotes ?? "",
+      rejectionReason: request.rejectionReason ?? "",
+      cancelledAt: request.cancelledAt ?? null,
+      statusHistory: request.statusHistory.map((entry) => ({
+        status: entry.status,
+        changedAt: entry.changedAt,
+        note: entry.note ?? "",
+      })),
+      recycling: {
+        records,
+        totalRecyclableWeight: roundWeight(
+          records.reduce((sum, record) => sum + record.recyclableWeight, 0)
+        ),
+        totalNonRecyclableWeight: roundWeight(
+          records.reduce((sum, record) => sum + record.nonRecyclableWeight, 0)
+        ),
+        processedCategories: records.filter(
+          (record) => record.processingStatus === PROCESSING_STATUS.PROCESSED
+        ).length,
+        totalCategories: request.categories.length,
+      },
+      createdAt: request.createdAt,
+      updatedAt: request.updatedAt,
+    },
+  });
+});
+
+requestRoutes.patch("/:id/cancel", loadOwnedRequest, async (_req, res) => {
+  const request = res.locals.request as HydratedDocument<ICollectionRequest>;
+  const cancelledAt = new Date();
+
+  // The status condition is part of the update so two concurrent requests (or
+  // a cancellation racing with the operator) can never bypass the rules.
+  const updated = await CollectionRequest.findOneAndUpdate(
+    {
+      _id: request._id,
+      customer: request.customer,
+      status: { $in: CANCELLABLE_STATUSES },
+    },
+    {
+      $set: { status: REQUEST_STATUS.CANCELLED, cancelledAt },
+      $push: {
+        statusHistory: {
+          status: REQUEST_STATUS.CANCELLED,
+          changedAt: cancelledAt,
+          note: "Cancelled by customer",
+        },
+      },
+    },
+    { new: true, runValidators: true }
+  );
+
+  if (!updated) {
+    const message =
+      request.status === REQUEST_STATUS.CANCELLED
+        ? "This request is already cancelled."
+        : request.status === REQUEST_STATUS.REJECTED
+          ? "A rejected request cannot be cancelled."
+          : "This request can no longer be cancelled because collection has already started.";
+    res.status(409).json({ success: false, message });
+    return;
+  }
+
+  res.json({
+    success: true,
+    message: `Request ${updated.requestNumber} cancelled successfully.`,
+    request: {
+      _id: String(updated._id),
+      requestNumber: updated.requestNumber,
+      status: updated.status,
+      paymentStatus: updated.paymentStatus,
+      cancelledAt: updated.cancelledAt ?? cancelledAt,
+    },
+  });
+});
+
+requestRoutes.post("/", async (req, res) => {
   const auth = res.locals.auth as AuthContext;
   const body =
     req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
