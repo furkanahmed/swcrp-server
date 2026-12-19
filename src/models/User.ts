@@ -12,6 +12,9 @@ export interface IUser {
   phone?: string;
   role: Role;
   active: boolean;
+  // Mirrors Better Auth's admin-plugin ban flag so a deactivated operator
+  // cannot sign in again until an Admin reactivates the account.
+  banned?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -26,6 +29,7 @@ const userSchema = new Schema<IUser>(
     phone: { type: String },
     role: { type: String, enum: ROLE_VALUES, default: ROLES.CUSTOMER },
     active: { type: Boolean, default: true },
+    banned: { type: Boolean },
   },
   { timestamps: true, collection: "user" }
 );
