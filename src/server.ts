@@ -7,7 +7,7 @@ import { adminAreaRoutes, areaRoutes } from "./routes/areaRoutes";
 import { adminCategoryRoutes, categoryRoutes } from "./routes/categoryRoutes";
 import { adminOperatorRoutes } from "./routes/operatorRoutes";
 import { notificationRoutes } from "./routes/notificationRoutes";
-import { requestRoutes } from "./routes/requestRoutes";
+import { adminRequestRoutes, requestRoutes } from "./routes/requestRoutes";
 import { uploadRoutes } from "./routes/uploadRoutes";
 import { profileRoutes } from "./routes/profileRoutes";
 
@@ -51,6 +51,7 @@ app.use("/api/admin/areas", adminAreaRoutes);
 app.use("/api/admin/operators", adminOperatorRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/requests", requestRoutes);
+app.use("/api/admin/requests", adminRequestRoutes);
 app.use("/api/uploads", uploadRoutes);
 app.use("/api/profile", profileRoutes);
 

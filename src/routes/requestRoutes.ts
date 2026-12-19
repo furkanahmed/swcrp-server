@@ -21,6 +21,7 @@ import {
   type IRequestCategory,
 } from "../models/CollectionRequest";
 import { RecyclingRecord } from "../models/RecyclingRecord";
+import { Payment } from "../models/Payment";
 import "../models/RecyclingCenter";
 import { User } from "../models/User";
 import { generateRequestNumber } from "../utils/generateRequestNumber";
@@ -684,4 +685,466 @@ requestRoutes.post("/", async (req, res) => {
     message: `Collection request ${request.requestNumber} submitted successfully.`,
     request: serializeRequest(request),
   });
+});
+
+export const adminRequestRoutes = Router();
+adminRequestRoutes.use(requireAuth, requireRole(ROLES.ADMIN));
+
+const loadAdminRequest: RequestHandler = async (req, res, next) => {
+  const id = req.params.id;
+  if (!id || !mongoose.isValidObjectId(id)) {
+    res.status(400).json({ success: false, message: "Invalid request id." });
+    return;
+  }
+  const request = await CollectionRequest.findById(id);
+  if (!request) {
+    res.status(404).json({ success: false, message: "Request not found." });
+    return;
+  }
+  res.locals.request = request;
+  next();
+};
+
+adminRequestRoutes.get("/", async (req, res) => {
+  const query = req.query as Record<string, unknown>;
+  const { page, limit, skip } = getPagination(query);
+  const search = typeof query.search === "string" ? query.search.trim() : "";
+  const requestStatus = typeof query.status === "string" ? query.status.trim() : "all";
+  const paymentStatus = typeof query.paymentStatus === "string"
+    ? query.paymentStatus.trim()
+    : "all";
+  const sort = typeof query.sort === "string" ? query.sort : "newest";
+
+  if (
+    requestStatus !== "all" &&
+    !REQUEST_STATUS_VALUES.includes(requestStatus as RequestStatus)
+  ) {
+    res.status(400).json({ success: false, message: "Select a valid request status." });
+    return;
+  }
+  if (
+    paymentStatus !== "all" &&
+    !Object.values(PAYMENT_STATUS).includes(paymentStatus as never)
+  ) {
+    res.status(400).json({ success: false, message: "Select a valid payment status." });
+    return;
+  }
+
+  const filter: Record<string, unknown> = {};
+  if (requestStatus !== "all") filter.status = requestStatus;
+  if (paymentStatus !== "all") filter.paymentStatus = paymentStatus;
+
+  if (search) {
+    const escaped = escapeRegex(search);
+    const customers = await User.find({
+      role: ROLES.CUSTOMER,
+      name: new RegExp(escaped, "i"),
+    }).select("_id").lean();
+    const customerIds = customers.map((customer) => customer._id);
+    filter.$or = [
+      { requestNumber: new RegExp(escaped, "i") },
+      { customer: { $in: customerIds } },
+    ];
+  }
+
+  const sortOption: Record<string, 1 | -1> =
+    sort === "oldest" ? { createdAt: 1 } : { createdAt: -1 };
+  const [requests, total] = await Promise.all([
+    CollectionRequest.find(filter)
+      .sort(sortOption)
+      .skip(skip)
+      .limit(limit)
+      .populate("customer", "name email phone")
+      .populate("assignedOperator", "name email phone")
+      .lean(),
+    CollectionRequest.countDocuments(filter),
+  ]);
+
+  res.json({
+    success: true,
+    requests: requests.map((request) => {
+      const customer = request.customer as unknown as { name?: string; email?: string; phone?: string } | null;
+      const operator = request.assignedOperator as unknown as { name?: string } | null;
+      const hasActualWeight = request.categories.some(
+        (item) => item.actualWeight !== undefined && item.actualWeight !== null
+      );
+      return {
+        _id: String(request._id),
+        requestNumber: request.requestNumber,
+        status: request.status,
+        paymentStatus: request.paymentStatus,
+        estimatedFee: request.estimatedFee,
+        finalFee: request.finalFee ?? null,
+        areaName: request.areaName,
+        pickupAddress: request.pickupAddress,
+        preferredDate: request.preferredDate,
+        preferredTimeSlot: request.preferredTimeSlot,
+        scheduledDate: request.scheduledDate ?? null,
+        scheduledTimeSlot: request.scheduledTimeSlot ?? "",
+        createdAt: request.createdAt,
+        customer: customer
+          ? { name: customer.name ?? "", email: customer.email ?? "", phone: customer.phone ?? "" }
+          : null,
+        assignedOperator: operator ? { name: operator.name ?? "" } : null,
+        totalEstimatedWeight: roundWeight(
+          request.categories.reduce((sum, item) => sum + item.estimatedWeight, 0)
+        ),
+        totalActualWeight: hasActualWeight
+          ? roundWeight(
+              request.categories.reduce((sum, item) => sum + (item.actualWeight ?? 0), 0)
+            )
+          : null,
+      };
+    }),
+    pagination: { page, limit, total, totalPages: getTotalPages(total, limit) },
+  });
+});
+
+adminRequestRoutes.get("/:id", loadAdminRequest, async (_req, res) => {
+  const request = res.locals.request as HydratedDocument<ICollectionRequest>;
+  const [customer, operator, payment, recyclingRecords] = await Promise.all([
+    User.findById(request.customer).select("name email phone").lean(),
+    request.assignedOperator
+      ? User.findById(request.assignedOperator).select("name email phone active").lean()
+      : Promise.resolve(null),
+    Payment.findOne({ request: request._id }).sort({ createdAt: -1 }).lean(),
+    RecyclingRecord.find({ request: request._id })
+      .populate("recyclingCenter", "name")
+      .sort({ createdAt: 1 })
+      .lean(),
+  ]);
+
+  const categoryNameById = new Map(
+    request.categories.map((item) => [String(item.category), item.name])
+  );
+  const recycling = recyclingRecords.map((record) => {
+    const center = record.recyclingCenter as unknown as { name?: string } | null;
+    return {
+      _id: String(record._id),
+      category: String(record.category),
+      categoryName: categoryNameById.get(String(record.category)) ?? "Unknown category",
+      actualWeight: record.actualWeight,
+      recyclableWeight: record.recyclableWeight,
+      nonRecyclableWeight: record.nonRecyclableWeight,
+      recyclingCenter: center?.name ?? "",
+      notes: record.notes ?? "",
+      processingStatus: record.processingStatus,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+    };
+  });
+
+  res.json({
+    success: true,
+    request: {
+      _id: String(request._id),
+      requestNumber: request.requestNumber,
+      status: request.status,
+      paymentStatus: request.paymentStatus,
+      estimatedFee: request.estimatedFee,
+      finalFee: request.finalFee ?? null,
+      areaName: request.areaName,
+      pickupAddress: request.pickupAddress,
+      preferredDate: request.preferredDate,
+      preferredTimeSlot: request.preferredTimeSlot,
+      instructions: request.instructions ?? "",
+      categories: request.categories.map((item) => ({
+        category: String(item.category),
+        name: item.name,
+        image: item.image ?? "",
+        unitPrice: item.unitPrice,
+        estimatedWeight: item.estimatedWeight,
+        actualWeight: item.actualWeight ?? null,
+        description: item.description ?? "",
+        wasteImage: item.wasteImage ?? "",
+        notes: item.notes ?? "",
+      })),
+      estimatedTotalWeight: roundWeight(
+        request.categories.reduce((sum, item) => sum + item.estimatedWeight, 0)
+      ),
+      actualTotalWeight: request.categories.some(
+        (item) => item.actualWeight !== undefined
+      )
+        ? roundWeight(
+            request.categories.reduce((sum, item) => sum + (item.actualWeight ?? 0), 0)
+          )
+        : null,
+      customer: customer
+        ? {
+            _id: String(customer._id),
+            name: customer.name,
+            email: customer.email,
+            phone: customer.phone ?? "",
+          }
+        : null,
+      assignedOperator: operator
+        ? {
+            _id: String(operator._id),
+            name: operator.name,
+            email: operator.email,
+            phone: operator.phone ?? "",
+            active: operator.active !== false,
+          }
+        : null,
+      scheduledDate: request.scheduledDate ?? null,
+      scheduledTimeSlot: request.scheduledTimeSlot ?? "",
+      collectionDate: request.collectionDate ?? null,
+      collectionProofImage: request.collectionProofImage ?? "",
+      collectionNotes: request.collectionNotes ?? "",
+      rejectionReason: request.rejectionReason ?? "",
+      cancelledAt: request.cancelledAt ?? null,
+      statusHistory: request.statusHistory.map((entry) => ({
+        status: entry.status,
+        changedAt: entry.changedAt,
+        note: entry.note ?? "",
+      })),
+      payment: payment
+        ? {
+            _id: String(payment._id),
+            sessionId: payment.sessionId,
+            transactionId: payment.transactionId ?? "",
+            amount: payment.amount,
+            method: payment.method,
+            status: payment.status,
+            failureReason: payment.failureReason ?? "",
+            paidAt: payment.paidAt ?? null,
+            createdAt: payment.createdAt,
+          }
+        : null,
+      recycling,
+      createdAt: request.createdAt,
+      updatedAt: request.updatedAt,
+    },
+  });
+});
+
+async function findActiveOperator(operatorId: unknown) {
+  if (typeof operatorId !== "string" || !mongoose.isValidObjectId(operatorId)) return null;
+  return User.findOne({
+    _id: operatorId,
+    role: ROLES.OPERATOR,
+    active: true,
+  });
+}
+
+adminRequestRoutes.patch("/:id/approve", loadAdminRequest, async (req, res) => {
+  const request = res.locals.request as HydratedDocument<ICollectionRequest>;
+  if (request.status !== REQUEST_STATUS.REQUESTED) {
+    res.status(409).json({
+      success: false,
+      message: "Only REQUESTED requests can be approved.",
+    });
+    return;
+  }
+
+  const operator = await findActiveOperator(
+    typeof req.body?.operatorId === "string" ? req.body.operatorId : ""
+  );
+  if (!operator) {
+    res.status(400).json({
+      success: false,
+      message: "Select an active Operator.",
+      errors: { operatorId: "Select an active Operator." },
+    });
+    return;
+  }
+
+  const changedAt = new Date();
+  request.status = REQUEST_STATUS.APPROVED;
+  request.assignedOperator = operator._id;
+  request.statusHistory.push({
+    status: REQUEST_STATUS.APPROVED,
+    changedAt,
+    note: `Approved and assigned to ${operator.name}`,
+  });
+  await request.save();
+
+  await Promise.allSettled([
+    notify({
+      userId: request.customer,
+      type: NOTIFICATION_TYPES.APPROVED,
+      title: "Collection request approved",
+      message: `Request ${request.requestNumber} was approved and assigned to ${operator.name}.`,
+      requestId: request._id,
+    }),
+    notify({
+      userId: operator._id,
+      type: NOTIFICATION_TYPES.APPROVED,
+      title: "New assigned collection request",
+      message: `Request ${request.requestNumber} was assigned to you.`,
+      requestId: request._id,
+    }),
+  ]);
+
+  res.json({
+    success: true,
+    message: `Request ${request.requestNumber} approved and assigned successfully.`,
+  });
+});
+
+adminRequestRoutes.patch("/:id/reject", loadAdminRequest, async (req, res) => {
+  const request = res.locals.request as HydratedDocument<ICollectionRequest>;
+  if (
+    request.status !== REQUEST_STATUS.REQUESTED &&
+    request.status !== REQUEST_STATUS.APPROVED &&
+    request.status !== REQUEST_STATUS.SCHEDULED
+  ) {
+    res.status(409).json({
+      success: false,
+      message: "This request can no longer be rejected.",
+    });
+    return;
+  }
+
+  const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+  if (reason.length < 3 || reason.length > 500) {
+    res.status(400).json({
+      success: false,
+      message: "Please enter a rejection reason.",
+      errors: { reason: "Rejection reason must be 3 to 500 characters." },
+    });
+    return;
+  }
+
+  const changedAt = new Date();
+  request.status = REQUEST_STATUS.REJECTED;
+  request.rejectionReason = reason;
+  request.statusHistory.push({
+    status: REQUEST_STATUS.REJECTED,
+    changedAt,
+    note: reason,
+  });
+  await request.save();
+
+  await notify({
+    userId: request.customer,
+    type: NOTIFICATION_TYPES.REJECTED,
+    title: "Collection request rejected",
+    message: `Request ${request.requestNumber} was rejected. Reason: ${reason}`,
+    requestId: request._id,
+  }).catch((error) => console.error("Reject notification failed:", error));
+
+  res.json({
+    success: true,
+    message: `Request ${request.requestNumber} rejected successfully.`,
+  });
+});
+
+adminRequestRoutes.patch("/:id/reassign", loadAdminRequest, async (req, res) => {
+  const request = res.locals.request as HydratedDocument<ICollectionRequest>;
+  if (!(CANCELLABLE_STATUSES as readonly RequestStatus[]).includes(request.status)) {
+    res.status(409).json({
+      success: false,
+      message: "This request can no longer be reassigned.",
+    });
+    return;
+  }
+  const operator = await findActiveOperator(
+    typeof req.body?.operatorId === "string" ? req.body.operatorId : ""
+  );
+  if (!operator) {
+    res.status(400).json({
+      success: false,
+      message: "Select an active Operator.",
+      errors: { operatorId: "Select an active Operator." },
+    });
+    return;
+  }
+
+  const previousOperatorId = request.assignedOperator
+    ? String(request.assignedOperator)
+    : "";
+  request.assignedOperator = operator._id;
+  await request.save();
+
+  if (previousOperatorId !== String(operator._id)) {
+    await notify({
+      userId: operator._id,
+      type: NOTIFICATION_TYPES.APPROVED,
+      title: "Collection request assigned",
+      message: `Request ${request.requestNumber} was assigned to you.`,
+      requestId: request._id,
+    }).catch((error) => console.error("Reassign notification failed:", error));
+  }
+
+  res.json({
+    success: true,
+    message: `Request ${request.requestNumber} reassigned successfully.`,
+  });
+});
+
+adminRequestRoutes.patch("/:id/cancel", loadAdminRequest, async (req, res) => {
+  const request = res.locals.request as HydratedDocument<ICollectionRequest>;
+  if (!(CANCELLABLE_STATUSES as readonly RequestStatus[]).includes(request.status)) {
+    res.status(409).json({
+      success: false,
+      message: "This request can no longer be cancelled.",
+    });
+    return;
+  }
+
+  const changedAt = new Date();
+  request.status = REQUEST_STATUS.CANCELLED;
+  request.cancelledAt = changedAt;
+  request.statusHistory.push({
+    status: REQUEST_STATUS.CANCELLED,
+    changedAt,
+    note: "Cancelled by admin",
+  });
+  await request.save();
+
+  await Promise.allSettled([
+    notify({
+      userId: request.customer,
+      type: NOTIFICATION_TYPES.CANCELLED,
+      title: "Collection request cancelled",
+      message: `Request ${request.requestNumber} was cancelled by an Admin.`,
+      requestId: request._id,
+    }),
+    ...(request.assignedOperator
+      ? [
+          notify({
+            userId: request.assignedOperator,
+            type: NOTIFICATION_TYPES.CANCELLED,
+            title: "Assigned request cancelled",
+            message: `Request ${request.requestNumber} was cancelled by an Admin.`,
+            requestId: request._id,
+          }),
+        ]
+      : []),
+  ]);
+
+  res.json({
+    success: true,
+    message: `Request ${request.requestNumber} cancelled successfully.`,
+  });
+});
+
+adminRequestRoutes.delete("/:id", loadAdminRequest, async (_req, res) => {
+  const request = res.locals.request as HydratedDocument<ICollectionRequest>;
+  const [payment, recycling] = await Promise.all([
+    Payment.exists({ request: request._id }),
+    RecyclingRecord.exists({ request: request._id }),
+  ]);
+  if (payment || recycling) {
+    res.status(409).json({
+      success: false,
+      message: "This request cannot be deleted because it has payment or collection records.",
+    });
+    return;
+  }
+  if (
+    request.status === REQUEST_STATUS.COLLECTED ||
+    request.status === REQUEST_STATUS.AWAITING_PAYMENT ||
+    request.status === REQUEST_STATUS.PAID ||
+    request.status === REQUEST_STATUS.COMPLETED
+  ) {
+    res.status(409).json({
+      success: false,
+      message: "This request cannot be deleted after collection starts.",
+    });
+    return;
+  }
+  await CollectionRequest.deleteOne({ _id: request._id });
+  res.json({ success: true, message: "Request deleted successfully." });
 });
