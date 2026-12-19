@@ -9,6 +9,7 @@ import {
 } from "../utils/uploadImage";
 
 const WASTE_IMAGE_FOLDER = "swcrp/waste";
+const PROFILE_IMAGE_FOLDER = "swcrp/profiles";
 
 export const uploadRoutes = Router();
 
@@ -31,6 +32,31 @@ uploadRoutes.post(
       });
     } catch (error) {
       console.error("Waste image upload failed:", error);
+      res.status(502).json({
+        success: false,
+        message: "Image upload failed. Please try again.",
+      });
+    }
+  }
+);
+
+uploadRoutes.post(
+  "/profile-image",
+  requireAuth,
+  requireRole(ROLES.CUSTOMER),
+  parseImage("image", { required: true }),
+  async (_req, res) => {
+    const imageFile = res.locals.imageFile as ParsedImageFile;
+
+    try {
+      const uploaded = await uploadImage(imageFile, PROFILE_IMAGE_FOLDER);
+      res.status(201).json({
+        success: true,
+        message: "Profile image uploaded successfully.",
+        url: uploaded.url,
+      });
+    } catch (error) {
+      console.error("Profile image upload failed:", error);
       res.status(502).json({
         success: false,
         message: "Image upload failed. Please try again.",

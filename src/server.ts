@@ -9,6 +9,7 @@ import { adminOperatorRoutes } from "./routes/operatorRoutes";
 import { notificationRoutes } from "./routes/notificationRoutes";
 import { requestRoutes } from "./routes/requestRoutes";
 import { uploadRoutes } from "./routes/uploadRoutes";
+import { profileRoutes } from "./routes/profileRoutes";
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -36,6 +37,8 @@ app.get("/api/me", requireAuth, (_req, res) => {
       id: auth.user._id,
       name: auth.user.name,
       email: auth.user.email,
+      phone: auth.user.phone ?? null,
+      image: auth.user.image ?? null,
       role: auth.user.role,
     },
   });
@@ -49,6 +52,7 @@ app.use("/api/admin/operators", adminOperatorRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/requests", requestRoutes);
 app.use("/api/uploads", uploadRoutes);
+app.use("/api/profile", profileRoutes);
 
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   console.error("Unhandled API error:", error);

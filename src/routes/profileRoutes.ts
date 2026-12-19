@@ -1,0 +1,96 @@
+import { Router } from "express";
+import { ROLES } from "../constants";
+import { requireAuth, type AuthContext } from "../middleware/auth";
+import { requireRole } from "../middleware/requireRole";
+import { User } from "../models/User";
+
+const NAME_MIN = 2;
+const NAME_MAX = 100;
+const PHONE_MIN = 6;
+const PHONE_MAX = 30;
+const PHONE_PATTERN = /^[0-9+\-\s()]+$/;
+
+export const profileRoutes = Router();
+
+profileRoutes.use(requireAuth, requireRole(ROLES.CUSTOMER));
+
+profileRoutes.get("/", (_req, res) => {
+  const auth = res.locals.auth as AuthContext;
+  res.json({
+    success: true,
+    profile: {
+      id: String(auth.user._id),
+      name: auth.user.name,
+      email: auth.user.email,
+      phone: auth.user.phone ?? "",
+      image: auth.user.image ?? null,
+      role: auth.user.role,
+    },
+  });
+});
+
+profileRoutes.patch("/", async (req, res) => {
+  const auth = res.locals.auth as AuthContext;
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const errors: Record<string, string> = {};
+
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  if (name.length < NAME_MIN || name.length > NAME_MAX) {
+    errors.name = `Name must be ${NAME_MIN}-${NAME_MAX} characters.`;
+  }
+
+  const phone = typeof body.phone === "string" ? body.phone.trim() : "";
+  if (phone.length < PHONE_MIN || phone.length > PHONE_MAX || !PHONE_PATTERN.test(phone)) {
+    errors.phone = `Phone must be ${PHONE_MIN}-${PHONE_MAX} characters using numbers, spaces, +, -, or parentheses.`;
+  }
+
+  let image: string | null | undefined;
+  if (body.image !== undefined) {
+    if (body.image === null || body.image === "") {
+      image = null;
+    } else if (
+      typeof body.image === "string" &&
+      /^https:\/\/res\.cloudinary\.com\/[^\s]+$/.test(body.image)
+    ) {
+      image = body.image;
+    } else {
+      errors.image = "Profile image must be an uploaded Cloudinary image.";
+    }
+  }
+
+  if (Object.keys(errors).length > 0) {
+    res.status(400).json({
+      success: false,
+      message: "Please correct the profile fields.",
+      errors,
+    });
+    return;
+  }
+
+  const update: Record<string, unknown> = { name, phone };
+  if (image !== undefined) update.image = image;
+
+  const updatedUser = await User.findByIdAndUpdate(
+    auth.user._id,
+    { $set: update },
+    { new: true, runValidators: true }
+  );
+
+  if (!updatedUser) {
+    res.status(404).json({ success: false, message: "Profile not found." });
+    return;
+  }
+
+  res.json({
+    success: true,
+    message: "Profile updated successfully.",
+    profile: {
+      id: String(updatedUser._id),
+      name: updatedUser.name,
+      email: updatedUser.email,
+      phone: updatedUser.phone ?? "",
+      image: updatedUser.image ?? null,
+      role: updatedUser.role,
+    },
+  });
+});
