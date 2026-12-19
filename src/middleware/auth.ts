@@ -25,7 +25,7 @@ export async function requireAuth(
     const payload = await verifyBearerToken(header.slice(7).trim());
     const user = await User.findById(payload.userId);
 
-    if (!user || !user.active) {
+    if (!user || user.active === false) {
       res.status(401).json({ success: false, message: "Account is inactive or not found" });
       return;
     }

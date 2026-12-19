@@ -1,11 +1,10 @@
-import { randomUUID } from "node:crypto";
-import { Schema } from "mongoose";
+import { Schema, Types } from "mongoose";
 import { ROLES, ROLE_VALUES, type Role } from "../constants";
 import { registerModel } from "./register";
 
 export interface IUser {
-  // Better Auth stores string ids, so we keep _id as a string here too.
-  _id: string;
+  // Better Auth's MongoDB adapter stores user ids as ObjectId values.
+  _id: Types.ObjectId;
   name: string;
   email: string;
   emailVerified: boolean;
@@ -19,7 +18,7 @@ export interface IUser {
 
 const userSchema = new Schema<IUser>(
   {
-    _id: { type: String, default: () => randomUUID() },
+    _id: { type: Schema.Types.ObjectId, auto: true },
     name: { type: String, required: true, trim: true },
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
     emailVerified: { type: Boolean, default: false },

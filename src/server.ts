@@ -1,8 +1,9 @@
 import "dotenv/config";
 import cors from "cors";
-import express from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
 import { connectDB } from "./config/db";
 import { requireAuth, type AuthContext } from "./middleware/auth";
+import { adminCategoryRoutes, categoryRoutes } from "./routes/categoryRoutes";
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -33,6 +34,14 @@ app.get("/api/me", requireAuth, (_req, res) => {
       role: auth.user.role,
     },
   });
+});
+
+app.use("/api/categories", categoryRoutes);
+app.use("/api/admin/categories", adminCategoryRoutes);
+
+app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error("Unhandled API error:", error);
+  res.status(500).json({ success: false, message: "Something went wrong on the server." });
 });
 
 app.listen(PORT, () => {
