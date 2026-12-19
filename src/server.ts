@@ -3,6 +3,7 @@ import cors from "cors";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { connectDB } from "./config/db";
 import { requireAuth, type AuthContext } from "./middleware/auth";
+import { adminAreaRoutes, areaRoutes } from "./routes/areaRoutes";
 import { adminCategoryRoutes, categoryRoutes } from "./routes/categoryRoutes";
 
 const app = express();
@@ -38,6 +39,8 @@ app.get("/api/me", requireAuth, (_req, res) => {
 
 app.use("/api/categories", categoryRoutes);
 app.use("/api/admin/categories", adminCategoryRoutes);
+app.use("/api/areas", areaRoutes);
+app.use("/api/admin/areas", adminAreaRoutes);
 
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   console.error("Unhandled API error:", error);
