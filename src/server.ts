@@ -6,6 +6,7 @@ import { requireAuth, type AuthContext } from "./middleware/auth";
 import { adminAreaRoutes, areaRoutes } from "./routes/areaRoutes";
 import { adminCategoryRoutes, categoryRoutes } from "./routes/categoryRoutes";
 import { adminOperatorRoutes } from "./routes/operatorRoutes";
+import { notificationRoutes } from "./routes/notificationRoutes";
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -43,6 +44,7 @@ app.use("/api/admin/categories", adminCategoryRoutes);
 app.use("/api/areas", areaRoutes);
 app.use("/api/admin/areas", adminAreaRoutes);
 app.use("/api/admin/operators", adminOperatorRoutes);
+app.use("/api/notifications", notificationRoutes);
 
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   console.error("Unhandled API error:", error);
