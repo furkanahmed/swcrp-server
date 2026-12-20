@@ -50,6 +50,9 @@ const recyclingRecordSchema = new Schema<IRecyclingRecord>(
   { timestamps: true }
 );
 
+// One recycling record per request category, updated as processing progresses.
+recyclingRecordSchema.index({ request: 1, category: 1 }, { unique: true });
+
 export const RecyclingRecord = registerModel<IRecyclingRecord>(
   "RecyclingRecord",
   recyclingRecordSchema

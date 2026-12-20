@@ -1,13 +1,29 @@
 import { Router, type RequestHandler, type Response } from "express";
 import mongoose, { Types, type HydratedDocument } from "mongoose";
-import { NOTIFICATION_TYPES, REQUEST_STATUS, ROLES, TIME_SLOTS } from "../constants";
+import {
+  NOTIFICATION_TYPES,
+  PROCESSING_STATUS,
+  REQUEST_STATUS,
+  ROLES,
+  TIME_SLOTS,
+  type ProcessingStatus,
+} from "../constants";
 import { requireAuth, type AuthContext } from "../middleware/auth";
 import { requireRole } from "../middleware/requireRole";
 import { CollectionRequest } from "../models/CollectionRequest";
+import { RecyclingCenter } from "../models/RecyclingCenter";
+import { RecyclingRecord } from "../models/RecyclingRecord";
 import { User, type IUser } from "../models/User";
 import { escapeRegex, getPagination, getTotalPages } from "../utils/pagination";
 import { notify } from "../utils/notify";
 import { ACTUAL_WEIGHT_MAX, calculateFinalFee } from "../utils/finalFee";
+import {
+  areAllCategoriesProcessed,
+  isValidRecyclingStatus,
+  RECYCLING_NOTES_MAX,
+  roundWeight,
+  validateRecyclingWeights,
+} from "../utils/recycling";
 
 const NAME_MAX = 100;
 const EMAIL_MAX = 254;
@@ -456,10 +472,6 @@ function padTwo(value: number): string {
   return String(value).padStart(2, "0");
 }
 
-function roundWeight(value: number): number {
-  return Math.round((value + Number.EPSILON) * 1000) / 1000;
-}
-
 function parseDateOnly(value: unknown): Date | null {
   if (typeof value !== "string") return null;
   const dateString = value.trim();
@@ -511,6 +523,59 @@ function sendOperatorValidationError(
     message: "Please fix the highlighted fields.",
     errors,
   });
+}
+
+interface RecyclingSummaryRequest {
+  _id: Types.ObjectId;
+  categories: Array<{ category: Types.ObjectId; name: string }>;
+}
+
+async function buildRecyclingSummary(request: RecyclingSummaryRequest) {
+  const recyclingRecords = await RecyclingRecord.find({ request: request._id })
+    .populate("recyclingCenter", "name")
+    .sort({ createdAt: 1 })
+    .lean();
+
+  const categoryNameById = new Map(
+    request.categories.map((item) => [String(item.category), item.name])
+  );
+  const records = recyclingRecords.map((record) => {
+    const center = record.recyclingCenter as unknown as {
+      _id?: unknown;
+      name?: string;
+    } | null;
+
+    return {
+      _id: String(record._id),
+      category: String(record.category),
+      categoryName:
+        categoryNameById.get(String(record.category)) ?? "Unknown category",
+      actualWeight: record.actualWeight,
+      recyclableWeight: record.recyclableWeight,
+      nonRecyclableWeight: record.nonRecyclableWeight,
+      recyclingCenter: center
+        ? { _id: String(center._id), name: center.name ?? "" }
+        : null,
+      notes: record.notes ?? "",
+      processingStatus: record.processingStatus,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+    };
+  });
+
+  return {
+    records,
+    totalRecyclableWeight: roundWeight(
+      records.reduce((sum, record) => sum + record.recyclableWeight, 0)
+    ),
+    totalNonRecyclableWeight: roundWeight(
+      records.reduce((sum, record) => sum + record.nonRecyclableWeight, 0)
+    ),
+    processedCategories: records.filter(
+      (record) => record.processingStatus === PROCESSING_STATUS.PROCESSED
+    ).length,
+    totalCategories: request.categories.length,
+  };
 }
 
 operatorRequestRoutes.get("/", async (req, res) => {
@@ -630,6 +695,10 @@ operatorRequestRoutes.get("/:id", async (req, res) => {
     email?: string;
     phone?: string;
   } | null;
+  const [recycling, recyclingCenters] = await Promise.all([
+    buildRecyclingSummary(request),
+    RecyclingCenter.find({ active: true }).sort({ name: 1 }).select("name").lean(),
+  ]);
 
   res.json({
     success: true,
@@ -680,6 +749,11 @@ operatorRequestRoutes.get("/:id", async (req, res) => {
         status: item.status,
         changedAt: item.changedAt,
         note: item.note ?? "",
+      })),
+      recycling,
+      recyclingCenters: recyclingCenters.map((center) => ({
+        _id: String(center._id),
+        name: center.name,
       })),
       customer: customer
         ? {
@@ -1041,5 +1115,399 @@ operatorRequestRoutes.patch("/:id/confirm-fee", async (req, res) => {
       status: updated.status,
       finalFee: updated.finalFee,
     },
+  });
+});
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === 11000
+  );
+}
+
+operatorRequestRoutes.patch("/:id/recycling", async (req, res) => {
+  const auth = res.locals.auth as AuthContext;
+  const id = req.params.id;
+  if (!id || !mongoose.isValidObjectId(id)) {
+    res.status(400).json({ success: false, message: "Invalid request id." });
+    return;
+  }
+
+  const request = await CollectionRequest.findOne({
+    _id: id,
+    assignedOperator: auth.user._id,
+  });
+  if (!request) {
+    res.status(404).json({ success: false, message: "Assigned request not found." });
+    return;
+  }
+  if (request.status !== REQUEST_STATUS.PAID) {
+    res.status(409).json({
+      success: false,
+      message:
+        request.status === REQUEST_STATUS.COMPLETED
+          ? "This request is already completed."
+          : "Recycling can only be recorded after payment is completed.",
+    });
+    return;
+  }
+
+  const body =
+    req.body && typeof req.body === "object"
+      ? (req.body as Record<string, unknown>)
+      : {};
+  const errors: Record<string, string> = {};
+
+  const categoryId =
+    typeof body.categoryId === "string" ? body.categoryId.trim() : "";
+  const category = mongoose.isValidObjectId(categoryId)
+    ? request.categories.find((item) => String(item.category) === categoryId)
+    : undefined;
+  if (!mongoose.isValidObjectId(categoryId)) {
+    errors.categoryId = "Select a valid waste category.";
+  } else if (!category) {
+    errors.categoryId = "Selected category does not belong to this request.";
+  }
+
+  let recyclableWeight: number | null = null;
+  let nonRecyclableWeight: number | null = null;
+  if (category) {
+    const weightResult = validateRecyclingWeights({
+      actualWeight: category.actualWeight,
+      recyclableWeight: body.recyclableWeight,
+      nonRecyclableWeight: body.nonRecyclableWeight,
+    });
+    if (weightResult.error) {
+      errors.weights = weightResult.error;
+    } else {
+      recyclableWeight = weightResult.recyclableWeight;
+      nonRecyclableWeight = weightResult.nonRecyclableWeight;
+    }
+  }
+
+  let recyclingCenter: Types.ObjectId | undefined;
+  const rawCenterId = body.recyclingCenterId;
+  if (rawCenterId !== undefined && rawCenterId !== null) {
+    if (typeof rawCenterId !== "string") {
+      errors.recyclingCenterId = "Select a valid recycling center.";
+    } else if (rawCenterId.trim()) {
+      const centerId = rawCenterId.trim();
+      if (!mongoose.isValidObjectId(centerId)) {
+        errors.recyclingCenterId = "Select a valid recycling center.";
+      } else {
+        const center = await RecyclingCenter.findOne({
+          _id: centerId,
+          active: true,
+        })
+          .select("_id")
+          .lean();
+        if (!center) {
+          errors.recyclingCenterId = "Select an active recycling center.";
+        } else {
+          recyclingCenter = center._id;
+        }
+      }
+    }
+  }
+
+  let notes: string | undefined;
+  if (body.notes !== undefined && body.notes !== null) {
+    if (typeof body.notes !== "string") {
+      errors.notes = "Processing notes must be text.";
+    } else {
+      const trimmedNotes = body.notes.trim();
+      if (trimmedNotes.length > RECYCLING_NOTES_MAX) {
+        errors.notes = `Processing notes must be ${RECYCLING_NOTES_MAX} characters or less.`;
+      } else if (trimmedNotes) {
+        notes = trimmedNotes;
+      }
+    }
+  }
+
+  let processingStatus: ProcessingStatus = PROCESSING_STATUS.PENDING;
+  if (body.processingStatus !== undefined && body.processingStatus !== null) {
+    if (!isValidRecyclingStatus(body.processingStatus)) {
+      errors.processingStatus = "Processing status must be PENDING or PROCESSED.";
+    } else {
+      processingStatus = body.processingStatus;
+    }
+  }
+
+  if (Object.keys(errors).length > 0) {
+    sendOperatorValidationError(res, errors);
+    return;
+  }
+
+  // Actual collected weight always comes from the saved request, never the client.
+  const actualWeight = roundWeight(category!.actualWeight as number);
+  const recyclable = recyclableWeight as number;
+  const nonRecyclable = nonRecyclableWeight as number;
+  const categoryObjectId = category!.category;
+
+  let record = await RecyclingRecord.findOne({
+    request: request._id,
+    category: categoryObjectId,
+  });
+  if (!record) {
+    record = new RecyclingRecord({
+      request: request._id,
+      operator: auth.user._id,
+      category: categoryObjectId,
+      actualWeight,
+      recyclableWeight: recyclable,
+      nonRecyclableWeight: nonRecyclable,
+      processingStatus,
+    });
+  } else {
+    record.operator = auth.user._id;
+    record.actualWeight = actualWeight;
+    record.recyclableWeight = recyclable;
+    record.nonRecyclableWeight = nonRecyclable;
+    record.processingStatus = processingStatus;
+  }
+  if (recyclingCenter) record.recyclingCenter = recyclingCenter;
+  else record.set("recyclingCenter", undefined);
+  if (notes !== undefined) record.notes = notes;
+  else record.set("notes", undefined);
+
+  try {
+    await record.save();
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      res.status(409).json({
+        success: false,
+        message: "This recycling record could not be saved. Please try again.",
+      });
+      return;
+    }
+    throw error;
+  }
+
+  const summary = await buildRecyclingSummary(request);
+  const savedRecord =
+    summary.records.find((item) => item.category === String(categoryObjectId)) ??
+    null;
+
+  res.json({
+    success: true,
+    message: "Recycling information saved.",
+    record: savedRecord,
+    recycling: summary,
+  });
+});
+
+operatorRequestRoutes.patch("/:id/complete", async (req, res) => {
+  const auth = res.locals.auth as AuthContext;
+  const id = req.params.id;
+  if (!id || !mongoose.isValidObjectId(id)) {
+    res.status(400).json({ success: false, message: "Invalid request id." });
+    return;
+  }
+
+  const request = await CollectionRequest.findOne({
+    _id: id,
+    assignedOperator: auth.user._id,
+  });
+  if (!request) {
+    res.status(404).json({ success: false, message: "Assigned request not found." });
+    return;
+  }
+  if (request.status !== REQUEST_STATUS.PAID) {
+    res.status(409).json({
+      success: false,
+      message:
+        request.status === REQUEST_STATUS.COMPLETED
+          ? "This request is already completed."
+          : "The request must be PAID before recycling can be completed.",
+    });
+    return;
+  }
+
+  const records = await RecyclingRecord.find({ request: request._id })
+    .select("category actualWeight recyclableWeight nonRecyclableWeight processingStatus")
+    .lean();
+  if (!areAllCategoriesProcessed(request.categories, records)) {
+    res.status(409).json({
+      success: false,
+      message:
+        "Mark every waste category as PROCESSED before completing the request.",
+    });
+    return;
+  }
+
+  const changedAt = new Date();
+  const updated = await CollectionRequest.findOneAndUpdate(
+    {
+      _id: id,
+      assignedOperator: auth.user._id,
+      status: REQUEST_STATUS.PAID,
+    },
+    {
+      $set: { status: REQUEST_STATUS.COMPLETED },
+      $push: {
+        statusHistory: {
+          status: REQUEST_STATUS.COMPLETED,
+          changedAt,
+          note: "Waste sorting and recycling completed.",
+        },
+      },
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    res.status(409).json({
+      success: false,
+      message: "The request could not be completed because its state changed.",
+    });
+    return;
+  }
+
+  // Notification failure must not roll back a completed request.
+  try {
+    await notify({
+      userId: updated.customer,
+      type: NOTIFICATION_TYPES.RECYCLING_COMPLETED,
+      title: "Recycling completed",
+      message: `Request ${updated.requestNumber} is completed. The recycling information is now available.`,
+      requestId: updated._id,
+    });
+  } catch (error) {
+    console.error("Recycling completion notification failed:", error);
+  }
+
+  res.json({
+    success: true,
+    message: "Request completed successfully.",
+    request: {
+      _id: String(updated._id),
+      requestNumber: updated.requestNumber,
+      status: updated.status,
+    },
+  });
+});
+
+// ---------- Operator: recycling queue ----------
+export const operatorRecyclingRoutes = Router();
+
+operatorRecyclingRoutes.use(requireAuth, requireRole(ROLES.OPERATOR));
+
+operatorRecyclingRoutes.get("/", async (req, res) => {
+  const auth = res.locals.auth as AuthContext;
+  const query = req.query as Record<string, unknown>;
+  const { page, limit, skip } = getPagination(query);
+  const search = typeof query.search === "string" ? query.search.trim() : "";
+  const status = typeof query.status === "string" ? query.status.trim() : "all";
+  const sort = typeof query.sort === "string" ? query.sort : "newest";
+
+  if (
+    status !== "all" &&
+    status !== REQUEST_STATUS.PAID &&
+    status !== REQUEST_STATUS.COMPLETED
+  ) {
+    res.status(400).json({
+      success: false,
+      message: "Select a valid recycling request status.",
+    });
+    return;
+  }
+
+  const filter: Record<string, unknown> = {
+    assignedOperator: auth.user._id,
+    status: {
+      $in:
+        status === "all"
+          ? [REQUEST_STATUS.PAID, REQUEST_STATUS.COMPLETED]
+          : [status],
+    },
+  };
+
+  if (search) {
+    const pattern = new RegExp(escapeRegex(search), "i");
+    const customers = await User.find({
+      role: ROLES.CUSTOMER,
+      name: pattern,
+    })
+      .select("_id")
+      .lean();
+    filter.$or = [
+      { requestNumber: pattern },
+      { customer: { $in: customers.map((customer) => customer._id) } },
+    ];
+  }
+
+  const sortOption: Record<string, 1 | -1> =
+    sort === "oldest" ? { createdAt: 1 } : { createdAt: -1 };
+
+  const [requests, total] = await Promise.all([
+    CollectionRequest.find(filter)
+      .sort(sortOption)
+      .skip(skip)
+      .limit(limit)
+      .populate("customer", "name email phone")
+      .lean(),
+    CollectionRequest.countDocuments(filter),
+  ]);
+
+  const requestIds = requests.map((request) => request._id);
+  const records =
+    requestIds.length > 0
+      ? await RecyclingRecord.find({ request: { $in: requestIds } })
+          .select("request category processingStatus")
+          .lean()
+      : [];
+  const processedByRequest = new Map<string, number>();
+  for (const record of records) {
+    if (record.processingStatus !== PROCESSING_STATUS.PROCESSED) continue;
+    const key = String(record.request);
+    processedByRequest.set(key, (processedByRequest.get(key) ?? 0) + 1);
+  }
+
+  res.json({
+    success: true,
+    requests: requests.map((request) => {
+      const customer = request.customer as unknown as {
+        name?: string;
+        email?: string;
+        phone?: string;
+      } | null;
+      const hasActualWeight = request.categories.some(
+        (item) => item.actualWeight !== undefined && item.actualWeight !== null
+      );
+
+      return {
+        _id: String(request._id),
+        requestNumber: request.requestNumber,
+        status: request.status,
+        paymentStatus: request.paymentStatus,
+        areaName: request.areaName,
+        pickupAddress: request.pickupAddress,
+        preferredDate: request.preferredDate,
+        scheduledDate: request.scheduledDate ?? null,
+        collectionDate: request.collectionDate ?? null,
+        finalFee: request.finalFee ?? null,
+        createdAt: request.createdAt,
+        customer: customer
+          ? {
+              name: customer.name ?? "",
+              email: customer.email ?? "",
+              phone: customer.phone ?? "",
+            }
+          : null,
+        totalActualWeight: hasActualWeight
+          ? roundWeight(
+              request.categories.reduce(
+                (sum, item) => sum + (item.actualWeight ?? 0),
+                0
+              )
+            )
+          : null,
+        processedCategories: processedByRequest.get(String(request._id)) ?? 0,
+        totalCategories: request.categories.length,
+      };
+    }),
+    pagination: { page, limit, total, totalPages: getTotalPages(total, limit) },
   });
 });

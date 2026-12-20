@@ -5,7 +5,11 @@ import { connectDB } from "./config/db";
 import { requireAuth, type AuthContext } from "./middleware/auth";
 import { adminAreaRoutes, areaRoutes } from "./routes/areaRoutes";
 import { adminCategoryRoutes, categoryRoutes } from "./routes/categoryRoutes";
-import { adminOperatorRoutes, operatorRequestRoutes } from "./routes/operatorRoutes";
+import {
+  adminOperatorRoutes,
+  operatorRecyclingRoutes,
+  operatorRequestRoutes,
+} from "./routes/operatorRoutes";
 import { notificationRoutes } from "./routes/notificationRoutes";
 import {
   paymentRoutes,
@@ -114,6 +118,7 @@ app.use("/api/areas", areaRoutes);
 app.use("/api/admin/areas", adminAreaRoutes);
 app.use("/api/admin/operators", adminOperatorRoutes);
 app.use("/api/operator/requests", operatorRequestRoutes);
+app.use("/api/operator/recycling", operatorRecyclingRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/requests", requestRoutes);
 app.use("/api/admin/requests", adminRequestRoutes);

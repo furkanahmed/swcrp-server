@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node --import tsx --test src/middleware/requireRole.test.js src/utils/finalFee.test.js src/utils/payment.test.js",
+    "test": "node --import tsx --test src/middleware/requireRole.test.js src/utils/finalFee.test.js src/utils/payment.test.js src/utils/recycling.test.js",
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
