@@ -7,6 +7,7 @@ import { CollectionRequest } from "../models/CollectionRequest";
 import { User, type IUser } from "../models/User";
 import { escapeRegex, getPagination, getTotalPages } from "../utils/pagination";
 import { notify } from "../utils/notify";
+import { ACTUAL_WEIGHT_MAX, calculateFinalFee } from "../utils/finalFee";
 
 const NAME_MAX = 100;
 const EMAIL_MAX = 254;
@@ -449,7 +450,6 @@ export const operatorRequestRoutes = Router();
 
 operatorRequestRoutes.use(requireAuth, requireRole(ROLES.OPERATOR));
 
-const ACTUAL_WEIGHT_MAX = 10000;
 const COLLECTION_NOTES_MAX = 500;
 
 function padTwo(value: number): string {
@@ -640,6 +640,8 @@ operatorRequestRoutes.get("/:id", async (req, res) => {
       paymentStatus: request.paymentStatus,
       estimatedFee: request.estimatedFee,
       finalFee: request.finalFee ?? null,
+      // Backend-computed preview shown to the Operator before confirming.
+      calculatedFinalFee: calculateFinalFee(request.categories),
       areaName: request.areaName,
       pickupAddress: request.pickupAddress,
       preferredDate: request.preferredDate,
@@ -950,6 +952,94 @@ operatorRequestRoutes.patch("/:id/collect", async (req, res) => {
           0
         )
       ),
+    },
+  });
+});
+
+operatorRequestRoutes.patch("/:id/confirm-fee", async (req, res) => {
+  const auth = res.locals.auth as AuthContext;
+  const id = req.params.id;
+  if (!id || !mongoose.isValidObjectId(id)) {
+    res.status(400).json({ success: false, message: "Invalid request id." });
+    return;
+  }
+
+  const request = await CollectionRequest.findOne({
+    _id: id,
+    assignedOperator: auth.user._id,
+  });
+  if (!request) {
+    res.status(404).json({ success: false, message: "Assigned request not found." });
+    return;
+  }
+  if (request.status !== REQUEST_STATUS.COLLECTED) {
+    res.status(409).json({
+      success: false,
+      message:
+        "The final fee can only be confirmed after waste collection is recorded.",
+    });
+    return;
+  }
+
+  // The request body is intentionally ignored: the fee is calculated only from
+  // the saved actual weights and the unit prices stored on the request.
+  const finalFee = calculateFinalFee(request.categories);
+  if (finalFee === null) {
+    res.status(409).json({
+      success: false,
+      message:
+        "Actual collected quantities are incomplete. Record valid actual weights for every category first.",
+    });
+    return;
+  }
+
+  const changedAt = new Date();
+  const updated = await CollectionRequest.findOneAndUpdate(
+    {
+      _id: id,
+      assignedOperator: auth.user._id,
+      status: REQUEST_STATUS.COLLECTED,
+    },
+    {
+      $set: {
+        status: REQUEST_STATUS.AWAITING_PAYMENT,
+        finalFee,
+      },
+      $push: {
+        statusHistory: {
+          status: REQUEST_STATUS.AWAITING_PAYMENT,
+          changedAt,
+          note: `Final collection fee of ${finalFee.toFixed(2)} calculated from the actual collected weights.`,
+        },
+      },
+    },
+    { new: true }
+  );
+
+  if (!updated) {
+    res.status(409).json({
+      success: false,
+      message: "The final fee could not be confirmed because the request state changed.",
+    });
+    return;
+  }
+
+  await notify({
+    userId: updated.customer,
+    type: NOTIFICATION_TYPES.AWAITING_PAYMENT,
+    title: "Final fee ready",
+    message: `The final collection fee for request ${updated.requestNumber} is ${finalFee.toFixed(2)}. You can now complete the payment.`,
+    requestId: updated._id,
+  });
+
+  res.json({
+    success: true,
+    message: "Final fee confirmed successfully.",
+    request: {
+      _id: String(updated._id),
+      requestNumber: updated.requestNumber,
+      status: updated.status,
+      finalFee: updated.finalFee,
     },
   });
 });
