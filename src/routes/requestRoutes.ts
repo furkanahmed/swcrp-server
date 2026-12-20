@@ -798,6 +798,270 @@ requestRoutes.post("/", async (req, res) => {
 export const adminRequestRoutes = Router();
 adminRequestRoutes.use(requireAuth, requireRole(ROLES.ADMIN));
 
+adminRequestRoutes.get("/overview", async (_req, res) => {
+  const now = new Date();
+  const startMonth = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1)
+  );
+  const endMonth = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)
+  );
+
+  const [
+    totalCustomers,
+    totalOperators,
+    requestAggregation,
+    recyclingAggregation,
+    paidPayments,
+  ] = await Promise.all([
+    User.countDocuments({ role: ROLES.CUSTOMER }),
+    User.countDocuments({ role: ROLES.OPERATOR }),
+    CollectionRequest.aggregate([
+      {
+        $facet: {
+          summary: [
+            {
+              $group: {
+                _id: null,
+                totalRequests: { $sum: 1 },
+                pendingRequests: {
+                  $sum: {
+                    $cond: [{ $eq: ["$status", REQUEST_STATUS.REQUESTED] }, 1, 0],
+                  },
+                },
+                scheduledPickups: {
+                  $sum: {
+                    $cond: [{ $eq: ["$status", REQUEST_STATUS.SCHEDULED] }, 1, 0],
+                  },
+                },
+                completedRequests: {
+                  $sum: {
+                    $cond: [{ $eq: ["$status", REQUEST_STATUS.COMPLETED] }, 1, 0],
+                  },
+                },
+                totalCollectedWaste: { $sum: "$totalCollectedWaste" },
+              },
+            },
+          ],
+          collectedWeight: [
+            { $match: { status: { $in: ["COLLECTED", "AWAITING_PAYMENT", "PAID", "COMPLETED"] } } },
+            { $unwind: "$categories" },
+            { $match: { "categories.actualWeight": { $type: "number" } } },
+            { $group: { _id: null, value: { $sum: "$categories.actualWeight" } } },
+          ],
+          categoryDistribution: [
+            { $match: { status: { $in: ["COLLECTED", "AWAITING_PAYMENT", "PAID", "COMPLETED"] } } },
+            { $unwind: "$categories" },
+            { $match: { "categories.actualWeight": { $type: "number" } } },
+            {
+              $group: {
+                _id: "$categories.name",
+                totalWeight: { $sum: "$categories.actualWeight" },
+              },
+            },
+            { $sort: { totalWeight: -1, _id: 1 } },
+          ],
+          statusDistribution: [
+            { $group: { _id: "$status", value: { $sum: 1 } } },
+            { $sort: { _id: 1 } },
+          ],
+          monthlyRequests: [
+            { $match: { createdAt: { $gte: startMonth, $lt: endMonth } } },
+            {
+              $group: {
+                _id: {
+                  $dateToString: {
+                    format: "%Y-%m",
+                    date: "$createdAt",
+                    timezone: "UTC",
+                  },
+                },
+                value: { $sum: 1 },
+              },
+            },
+            { $sort: { _id: 1 } },
+          ],
+          areaStats: [
+            { $unwind: "$categories" },
+            { $match: { "categories.actualWeight": { $type: "number" } } },
+            {
+              $group: {
+                _id: "$areaName",
+                totalWeight: { $sum: "$categories.actualWeight" },
+                requestCount: { $addToSet: "$_id" },
+              },
+            },
+            {
+              $project: {
+                _id: 1,
+                totalWeight: 1,
+                requestCount: { $size: "$requestCount" },
+              },
+            },
+            { $sort: { totalWeight: -1, _id: 1 } },
+          ],
+        },
+      },
+    ]),
+    RecyclingRecord.aggregate([
+      {
+        $facet: {
+          totals: [
+            {
+              $group: {
+                _id: null,
+                recyclableWeight: { $sum: "$recyclableWeight" },
+                nonRecyclableWeight: { $sum: "$nonRecyclableWeight" },
+              },
+            },
+          ],
+          centerPerformance: [
+            { $match: { recyclingCenter: { $exists: true, $ne: null } } },
+            {
+              $lookup: {
+                from: "recyclingcenters",
+                localField: "recyclingCenter",
+                foreignField: "_id",
+                as: "center",
+              },
+            },
+            { $unwind: "$center" },
+            {
+              $group: {
+                _id: "$center.name",
+                recyclableWeight: { $sum: "$recyclableWeight" },
+                nonRecyclableWeight: { $sum: "$nonRecyclableWeight" },
+                recordCount: { $sum: 1 },
+              },
+            },
+            { $sort: { recyclableWeight: -1, _id: 1 } },
+          ],
+          monthlyWaste: [
+            {
+              $match: {
+                createdAt: { $gte: startMonth, $lt: endMonth },
+              },
+            },
+            {
+              $group: {
+                _id: {
+                  $dateToString: {
+                    format: "%Y-%m",
+                    date: "$createdAt",
+                    timezone: "UTC",
+                  },
+                },
+                recyclableWeight: { $sum: "$recyclableWeight" },
+                nonRecyclableWeight: { $sum: "$nonRecyclableWeight" },
+              },
+            },
+            { $sort: { _id: 1 } },
+          ],
+        },
+      },
+    ]),
+    Payment.aggregate([
+      { $match: { status: PAYMENT_STATUS.PAID } },
+      {
+        $facet: {
+          totalRevenue: [{ $group: { _id: null, value: { $sum: "$amount" } } }],
+          monthlyRevenue: [
+            {
+              $match: {
+                paidAt: { $type: "date", $gte: startMonth, $lt: endMonth },
+              },
+            },
+            {
+              $group: {
+                _id: {
+                  $dateToString: {
+                    format: "%Y-%m",
+                    date: "$paidAt",
+                    timezone: "UTC",
+                  },
+                },
+                value: { $sum: "$amount" },
+              },
+            },
+            { $sort: { _id: 1 } },
+          ],
+        },
+      },
+    ]),
+  ]);
+
+  const requests = requestAggregation[0];
+  const recycling = recyclingAggregation[0];
+  const payments = paidPayments[0];
+  const requestSummary = requests?.summary?.[0];
+  const recyclingTotals = recycling?.totals?.[0];
+
+  res.json({
+    success: true,
+    overview: {
+      totalCustomers,
+      totalOperators,
+      totalCollectionRequests: requestSummary?.totalRequests ?? 0,
+      pendingRequests: requestSummary?.pendingRequests ?? 0,
+      scheduledPickups: requestSummary?.scheduledPickups ?? 0,
+      completedRequests: requestSummary?.completedRequests ?? 0,
+      totalWasteCollected: roundWeight(requests?.collectedWeight?.[0]?.value ?? 0),
+      totalRecycledWaste: roundWeight(recyclingTotals?.recyclableWeight ?? 0),
+      totalRevenue: Number((payments?.totalRevenue?.[0]?.value ?? 0).toFixed(2)),
+      monthlyCollectionRequests: (requests?.monthlyRequests ?? []).map(
+        (item: { _id: string; value: number }) => ({
+          month: item._id,
+          value: item.value,
+        })
+      ),
+      monthlyRevenue: (payments?.monthlyRevenue ?? []).map(
+        (item: { _id: string; value: number }) => ({
+          month: item._id,
+          value: Number(item.value.toFixed(2)),
+        })
+      ),
+      categoryDistribution: (requests?.categoryDistribution ?? []).map(
+        (item: { _id: string; totalWeight: number }) => ({
+          category: item._id,
+          totalWeight: roundWeight(item.totalWeight),
+        })
+      ),
+      recycledVsNonRecycled: {
+        recyclableWeight: roundWeight(recyclingTotals?.recyclableWeight ?? 0),
+        nonRecyclableWeight: roundWeight(recyclingTotals?.nonRecyclableWeight ?? 0),
+      },
+      statusDistribution: (requests?.statusDistribution ?? []).map(
+        (item: { _id: string; value: number }) => ({
+          status: item._id,
+          value: item.value,
+        })
+      ),
+      areaStats: (requests?.areaStats ?? []).map(
+        (item: { _id: string; totalWeight: number; requestCount: number }) => ({
+          area: item._id,
+          totalWeight: roundWeight(item.totalWeight),
+          requestCount: item.requestCount,
+        })
+      ),
+      recyclingCenterPerformance: (recycling?.centerPerformance ?? []).map(
+        (item: { _id: string; recyclableWeight: number; nonRecyclableWeight: number; recordCount: number }) => ({
+          center: item._id,
+          recyclableWeight: roundWeight(item.recyclableWeight),
+          nonRecyclableWeight: roundWeight(item.nonRecyclableWeight),
+          recordCount: item.recordCount,
+        })
+      ),
+      monthlyWaste: (recycling?.monthlyWaste ?? []).map(
+        (item: { _id: string; recyclableWeight: number; nonRecyclableWeight: number }) => ({
+          month: item._id,
+          recyclableWeight: roundWeight(item.recyclableWeight),
+          nonRecyclableWeight: roundWeight(item.nonRecyclableWeight),
+        })
+      ),
+    },
+  });
+});
+
 const loadAdminRequest: RequestHandler = async (req, res, next) => {
   const id = req.params.id;
   if (!id || !mongoose.isValidObjectId(id)) {
