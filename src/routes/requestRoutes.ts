@@ -911,7 +911,15 @@ adminRequestRoutes.get("/:id", loadAdminRequest, async (_req, res) => {
             createdAt: payment.createdAt,
           }
         : null,
-      recycling,
+      recycling: {
+        records: recycling,
+        totalRecyclableWeight: roundWeight(
+          recycling.reduce((sum, record) => sum + record.recyclableWeight, 0)
+        ),
+        totalNonRecyclableWeight: roundWeight(
+          recycling.reduce((sum, record) => sum + record.nonRecyclableWeight, 0)
+        ),
+      },
       createdAt: request.createdAt,
       updatedAt: request.updatedAt,
     },

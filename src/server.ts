@@ -7,6 +7,10 @@ import { adminAreaRoutes, areaRoutes } from "./routes/areaRoutes";
 import { adminCategoryRoutes, categoryRoutes } from "./routes/categoryRoutes";
 import { adminOperatorRoutes, operatorRequestRoutes } from "./routes/operatorRoutes";
 import { notificationRoutes } from "./routes/notificationRoutes";
+import {
+  paymentRoutes,
+  paymentWebhookHandler,
+} from "./routes/paymentRoutes";
 import { adminRequestRoutes, requestRoutes } from "./routes/requestRoutes";
 import { uploadRoutes } from "./routes/uploadRoutes";
 import { profileRoutes } from "./routes/profileRoutes";
@@ -46,17 +50,11 @@ function getMongoNodeErrors(error: unknown): string[] {
   });
 }
 
-app.use(cors({ origin: frontendUrl, credentials: true }));
-app.use(express.json());
-
-app.get("/", (_req, res) => {
-  res.json({
-    success: true,
-    message: "SWCRP Backend API is running!",
-  });
-});
-
-app.use("/api", async (_req, res, next) => {
+const connectDatabase = async (
+  _req: Request,
+  res: Response,
+  next: NextFunction
+) => {
   try {
     await connectDB();
     next();
@@ -73,7 +71,27 @@ app.use("/api", async (_req, res, next) => {
       message: "Database connection is unavailable. Please try again later.",
     });
   }
+};
+
+app.use(cors({ origin: frontendUrl, credentials: true }));
+
+// Stripe signs the exact raw body, so this route must stay before express.json().
+app.post(
+  "/api/payments/webhook",
+  express.raw({ type: "application/json", limit: "1mb" }),
+  connectDatabase,
+  paymentWebhookHandler
+);
+app.use(express.json());
+
+app.get("/", (_req, res) => {
+  res.json({
+    success: true,
+    message: "SWCRP Backend API is running!",
+  });
 });
+
+app.use("/api", connectDatabase);
 
 app.get("/api/me", requireAuth, (_req, res) => {
   const auth = res.locals.auth as AuthContext;
@@ -99,6 +117,7 @@ app.use("/api/operator/requests", operatorRequestRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/requests", requestRoutes);
 app.use("/api/admin/requests", adminRequestRoutes);
+app.use("/api/payments", paymentRoutes);
 app.use("/api/uploads", uploadRoutes);
 app.use("/api/profile", profileRoutes);
 
