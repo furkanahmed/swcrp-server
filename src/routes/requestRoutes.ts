@@ -307,6 +307,114 @@ export const requestRoutes = Router();
 // Every customer request endpoint needs an authenticated, active customer.
 requestRoutes.use(requireAuth, requireRole(ROLES.CUSTOMER));
 
+requestRoutes.get("/overview", async (req, res) => {
+  const auth = res.locals.auth as AuthContext;
+  const customerId = auth.user._id;
+
+  const [requestStats, paidStats, recentRequests] = await Promise.all([
+    CollectionRequest.aggregate([
+      { $match: { customer: customerId } },
+      {
+        $facet: {
+          summary: [
+            {
+              $group: {
+                _id: null,
+                totalRequests: { $sum: 1 },
+                pendingRequests: {
+                  $sum: { $cond: [{ $eq: ["$status", REQUEST_STATUS.REQUESTED] }, 1, 0] },
+                },
+                scheduledPickups: {
+                  $sum: { $cond: [{ $eq: ["$status", REQUEST_STATUS.SCHEDULED] }, 1, 0] },
+                },
+                completedCollections: {
+                  $sum: { $cond: [{ $eq: ["$status", REQUEST_STATUS.COMPLETED] }, 1, 0] },
+                },
+              },
+            },
+          ],
+          totalWaste: [
+            { $unwind: "$categories" },
+            { $match: { "categories.actualWeight": { $ne: null } } },
+            {
+              $group: {
+                _id: null,
+                value: { $sum: "$categories.actualWeight" },
+              },
+            },
+          ],
+          statusOverview: [
+            {
+              $group: {
+                _id: "$status",
+                count: { $sum: 1 },
+              },
+            },
+            { $sort: { _id: 1 } },
+          ],
+        },
+      },
+    ]),
+    Payment.aggregate([
+      { $match: { customer: customerId, status: PAYMENT_STATUS.PAID } },
+      { $group: { _id: null, totalAmountPaid: { $sum: "$amount" } } },
+    ]),
+    CollectionRequest.find({ customer: customerId })
+      .sort({ createdAt: -1 })
+      .limit(5)
+      .lean(),
+  ]);
+
+  const summary = requestStats[0]?.summary?.[0] as
+    | {
+        totalRequests: number;
+        pendingRequests: number;
+        scheduledPickups: number;
+        completedCollections: number;
+      }
+    | undefined;
+  const waste = requestStats[0]?.totalWaste?.[0] as { value: number } | undefined;
+  const statusOverview = (requestStats[0]?.statusOverview ?? []) as Array<{
+    _id: RequestStatus;
+    count: number;
+  }>;
+  const paid = paidStats[0] as { totalAmountPaid: number } | undefined;
+
+  res.json({
+    success: true,
+    overview: {
+      totalRequests: summary?.totalRequests ?? 0,
+      pendingRequests: summary?.pendingRequests ?? 0,
+      scheduledPickups: summary?.scheduledPickups ?? 0,
+      completedCollections: summary?.completedCollections ?? 0,
+      totalWasteCollected: roundWeight(waste?.value ?? 0),
+      totalAmountPaid: Number((paid?.totalAmountPaid ?? 0).toFixed(2)),
+      statusOverview: statusOverview.map((item) => ({
+        status: item._id,
+        count: item.count,
+      })),
+      recentRequests: recentRequests.map((request) => ({
+        _id: String(request._id),
+        requestNumber: request.requestNumber,
+        status: request.status,
+        paymentStatus: request.paymentStatus,
+        areaName: request.areaName,
+        preferredDate: request.preferredDate,
+        finalFee: request.finalFee ?? null,
+        estimatedFee: request.estimatedFee,
+        totalActualWeight: request.categories.some(
+          (item) => item.actualWeight !== undefined && item.actualWeight !== null
+        )
+          ? roundWeight(
+              request.categories.reduce((sum, item) => sum + (item.actualWeight ?? 0), 0)
+            )
+          : null,
+        createdAt: request.createdAt,
+      })),
+    },
+  });
+});
+
 const loadOwnedRequest: RequestHandler = async (req, res, next) => {
   const id = req.params.id;
   if (!id || !mongoose.isValidObjectId(id)) {
