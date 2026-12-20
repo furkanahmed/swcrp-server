@@ -1012,6 +1012,20 @@ operatorRequestRoutes.patch("/:id/collect", async (req, res) => {
     return;
   }
 
+  // Notify the Customer after the collection record is saved. A notification
+  // failure must not roll back an already-recorded collection.
+  try {
+    await notify({
+      userId: updated.customer,
+      type: NOTIFICATION_TYPES.COLLECTED,
+      title: "Waste collected",
+      message: `Waste for request ${updated.requestNumber} was collected. The final collection fee is being prepared.`,
+      requestId: updated._id,
+    });
+  } catch (error) {
+    console.error("Collection notification failed:", error);
+  }
+
   res.json({
     success: true,
     message: "Waste collection recorded successfully.",

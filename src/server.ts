@@ -16,6 +16,7 @@ import {
   paymentWebhookHandler,
 } from "./routes/paymentRoutes";
 import { adminRequestRoutes, requestRoutes } from "./routes/requestRoutes";
+import { aiRoutes } from "./routes/aiRoutes";
 import { uploadRoutes } from "./routes/uploadRoutes";
 import { profileRoutes } from "./routes/profileRoutes";
 
@@ -125,6 +126,7 @@ app.use("/api/admin/requests", adminRequestRoutes);
 app.use("/api/payments", paymentRoutes);
 app.use("/api/uploads", uploadRoutes);
 app.use("/api/profile", profileRoutes);
+app.use("/api/ai", aiRoutes);
 
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   console.error("Unhandled API error:", error);
