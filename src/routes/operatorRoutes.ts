@@ -73,6 +73,24 @@ interface RawOperatorStats {
   totalCollectedWeight: number;
 }
 
+interface OperatorOverviewAggregation {
+  summary: Array<{
+    totalAssignedRequests: number;
+    newAssignedRequests: number;
+    scheduledPickups: number;
+    collectedRequests: number;
+    completedRequests: number;
+  }>;
+  totalWasteWeight: Array<{ value: number }>;
+  categoryDistribution: Array<{ _id: string; totalWeight: number }>;
+  monthlyCollectionStats: Array<{
+    _id: string;
+    collectedRequests: number;
+    completedRequests: number;
+  }>;
+  monthlyWasteWeight: Array<{ _id: string; totalWeight: number }>;
+}
+
 function emptyStats(): OperatorStats {
   return {
     assignedRequests: 0,
@@ -467,6 +485,157 @@ export const operatorRequestRoutes = Router();
 operatorRequestRoutes.use(requireAuth, requireRole(ROLES.OPERATOR));
 
 const COLLECTION_NOTES_MAX = 500;
+
+operatorRequestRoutes.get("/overview", async (_req, res) => {
+  const auth = res.locals.auth as AuthContext;
+  const now = new Date();
+  const startMonth = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1)
+  );
+  const endMonth = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)
+  );
+
+  const [overview] = await CollectionRequest.aggregate<OperatorOverviewAggregation>([
+    { $match: { assignedOperator: auth.user._id } },
+    {
+      $facet: {
+        summary: [
+          {
+            $group: {
+              _id: null,
+              totalAssignedRequests: { $sum: 1 },
+              newAssignedRequests: {
+                $sum: {
+                  $cond: [{ $eq: ["$status", REQUEST_STATUS.APPROVED] }, 1, 0],
+                },
+              },
+              scheduledPickups: {
+                $sum: {
+                  $cond: [{ $eq: ["$status", REQUEST_STATUS.SCHEDULED] }, 1, 0],
+                },
+              },
+              collectedRequests: {
+                $sum: {
+                  $cond: [{ $eq: ["$status", REQUEST_STATUS.COLLECTED] }, 1, 0],
+                },
+              },
+              completedRequests: {
+                $sum: {
+                  $cond: [{ $eq: ["$status", REQUEST_STATUS.COMPLETED] }, 1, 0],
+                },
+              },
+            },
+          },
+        ],
+        totalWasteWeight: [
+          { $match: { status: { $in: COLLECTED_STATUSES } } },
+          { $unwind: "$categories" },
+          { $match: { "categories.actualWeight": { $type: "number" } } },
+          {
+            $group: {
+              _id: null,
+              value: { $sum: "$categories.actualWeight" },
+            },
+          },
+        ],
+        categoryDistribution: [
+          { $match: { status: { $in: COLLECTED_STATUSES } } },
+          { $unwind: "$categories" },
+          { $match: { "categories.actualWeight": { $type: "number" } } },
+          {
+            $group: {
+              _id: "$categories.name",
+              totalWeight: { $sum: "$categories.actualWeight" },
+            },
+          },
+          { $sort: { totalWeight: -1, _id: 1 } },
+        ],
+        monthlyCollectionStats: [
+          {
+            $match: {
+              status: { $in: COLLECTED_STATUSES },
+              collectionDate: { $gte: startMonth, $lt: endMonth },
+            },
+          },
+          {
+            $group: {
+              _id: {
+                $dateToString: {
+                  format: "%Y-%m",
+                  date: "$collectionDate",
+                  timezone: "UTC",
+                },
+              },
+              collectedRequests: { $sum: 1 },
+              completedRequests: {
+                $sum: {
+                  $cond: [{ $eq: ["$status", REQUEST_STATUS.COMPLETED] }, 1, 0],
+                },
+              },
+            },
+          },
+          { $sort: { _id: 1 } },
+        ],
+        monthlyWasteWeight: [
+          {
+            $match: {
+              status: { $in: COLLECTED_STATUSES },
+              collectionDate: { $gte: startMonth, $lt: endMonth },
+            },
+          },
+          { $unwind: "$categories" },
+          { $match: { "categories.actualWeight": { $type: "number" } } },
+          {
+            $group: {
+              _id: {
+                $dateToString: {
+                  format: "%Y-%m",
+                  date: "$collectionDate",
+                  timezone: "UTC",
+                },
+              },
+              totalWeight: { $sum: "$categories.actualWeight" },
+            },
+          },
+          { $sort: { _id: 1 } },
+        ],
+      },
+    },
+  ]);
+  const summary = overview?.summary[0];
+
+  res.json({
+    success: true,
+    overview: {
+      totalAssignedRequests: summary?.totalAssignedRequests ?? 0,
+      newAssignedRequests: summary?.newAssignedRequests ?? 0,
+      scheduledPickups: summary?.scheduledPickups ?? 0,
+      collectedRequests: summary?.collectedRequests ?? 0,
+      completedRequests: summary?.completedRequests ?? 0,
+      totalCollectedWasteWeight: roundWeight(
+        overview?.totalWasteWeight[0]?.value ?? 0
+      ),
+      categoryDistribution: (overview?.categoryDistribution ?? []).map(
+        (item) => ({
+          category: item._id,
+          totalWeight: roundWeight(item.totalWeight),
+        })
+      ),
+      monthlyCollectionStats: (overview?.monthlyCollectionStats ?? []).map(
+        (item) => ({
+          month: item._id,
+          collectedRequests: item.collectedRequests,
+          completedRequests: item.completedRequests,
+        })
+      ),
+      monthlyWasteWeight: (overview?.monthlyWasteWeight ?? []).map((item) => ({
+        month: item._id,
+        totalWeight: roundWeight(item.totalWeight),
+      })),
+    },
+  });
+});
 
 function padTwo(value: number): string {
   return String(value).padStart(2, "0");
