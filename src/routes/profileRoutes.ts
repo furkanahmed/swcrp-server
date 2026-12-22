@@ -2,7 +2,7 @@ import { Router } from "express";
 import { ROLES } from "../constants";
 import { requireAuth, type AuthContext } from "../middleware/auth";
 import { requireRole } from "../middleware/requireRole";
-import { User } from "../models/User";
+import { User, type IUser } from "../models/User";
 import { readBody } from "../utils/routeHelpers";
 
 const NAME_MIN = 2;
@@ -11,27 +11,34 @@ const PHONE_MIN = 6;
 const PHONE_MAX = 30;
 const PHONE_PATTERN = /^[0-9+\-\s()]+$/;
 
+function serializeProfile(user: IUser) {
+  return {
+    id: String(user._id),
+    name: user.name,
+    email: user.email,
+    phone: user.phone ?? "",
+    image: user.image ?? null,
+    role: user.role,
+  };
+}
+
 export const profileRoutes = Router();
 
-profileRoutes.use(requireAuth, requireRole(ROLES.CUSTOMER));
+// Customers and Admins share the same profile endpoint. Operators get their
+// own profile page and image upload in T-40.
+profileRoutes.use(requireAuth, requireRole(ROLES.CUSTOMER, ROLES.ADMIN));
 
 profileRoutes.get("/", (_req, res) => {
   const auth = res.locals.auth as AuthContext;
   res.json({
     success: true,
-    profile: {
-      id: String(auth.user._id),
-      name: auth.user.name,
-      email: auth.user.email,
-      phone: auth.user.phone ?? "",
-      image: auth.user.image ?? null,
-      role: auth.user.role,
-    },
+    profile: serializeProfile(auth.user),
   });
 });
 
 profileRoutes.patch("/", async (req, res) => {
   const auth = res.locals.auth as AuthContext;
+  const isAdmin = auth.user.role === ROLES.ADMIN;
   const body = readBody(req.body);
   const errors: Record<string, string> = {};
 
@@ -46,7 +53,13 @@ profileRoutes.patch("/", async (req, res) => {
   }
 
   let image: string | null | undefined;
-  if (body.image !== undefined) {
+  if (isAdmin) {
+    // Admin profiles only allow name and phone updates. Reject attempts to
+    // submit an image, email, or role instead of silently accepting them.
+    if (body.image !== undefined || body.email !== undefined || body.role !== undefined) {
+      errors.account = "Admin profiles can only update name and phone number.";
+    }
+  } else if (body.image !== undefined) {
     if (body.image === null || body.image === "") {
       image = null;
     } else if (
@@ -85,13 +98,6 @@ profileRoutes.patch("/", async (req, res) => {
   res.json({
     success: true,
     message: "Profile updated successfully.",
-    profile: {
-      id: String(updatedUser._id),
-      name: updatedUser.name,
-      email: updatedUser.email,
-      phone: updatedUser.phone ?? "",
-      image: updatedUser.image ?? null,
-      role: updatedUser.role,
-    },
+    profile: serializeProfile(updatedUser),
   });
 });
