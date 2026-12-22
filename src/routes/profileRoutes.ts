@@ -24,9 +24,11 @@ function serializeProfile(user: IUser) {
 
 export const profileRoutes = Router();
 
-// Customers and Admins share the same profile endpoint. Operators get their
-// own profile page and image upload in T-40.
-profileRoutes.use(requireAuth, requireRole(ROLES.CUSTOMER, ROLES.ADMIN));
+// All three dashboard roles share one profile endpoint.
+profileRoutes.use(
+  requireAuth,
+  requireRole(ROLES.CUSTOMER, ROLES.OPERATOR, ROLES.ADMIN)
+);
 
 profileRoutes.get("/", (_req, res) => {
   const auth = res.locals.auth as AuthContext;
@@ -59,7 +61,13 @@ profileRoutes.patch("/", async (req, res) => {
     if (body.image !== undefined || body.email !== undefined || body.role !== undefined) {
       errors.account = "Admin profiles can only update name and phone number.";
     }
-  } else if (body.image !== undefined) {
+  } else {
+    if (body.email !== undefined || body.role !== undefined) {
+      errors.account = "Profiles can only update name, phone number, and profile image.";
+    }
+  }
+
+  if (!isAdmin && body.image !== undefined) {
     if (body.image === null || body.image === "") {
       image = null;
     } else if (

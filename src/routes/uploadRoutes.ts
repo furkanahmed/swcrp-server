@@ -13,21 +13,21 @@ import {
 const UPLOAD_ROUTES = [
   {
     path: "/waste-image",
-    role: ROLES.CUSTOMER,
+    roles: [ROLES.CUSTOMER] as const,
     folder: "swcrp/waste",
     successMessage: "Waste image uploaded successfully.",
     logLabel: "Waste image upload failed:",
   },
   {
     path: "/profile-image",
-    role: ROLES.CUSTOMER,
+    roles: [ROLES.CUSTOMER, ROLES.OPERATOR] as const,
     folder: "swcrp/profiles",
     successMessage: "Profile image uploaded successfully.",
     logLabel: "Profile image upload failed:",
   },
   {
     path: "/collection-proof",
-    role: ROLES.OPERATOR,
+    roles: [ROLES.OPERATOR] as const,
     folder: "swcrp/collection-proof",
     successMessage: "Collection proof uploaded successfully.",
     logLabel: "Collection proof upload failed:",
@@ -40,7 +40,7 @@ for (const route of UPLOAD_ROUTES) {
   uploadRoutes.post(
     route.path,
     requireAuth,
-    requireRole(route.role),
+    requireRole(...route.roles),
     parseImage("image", { required: true }),
     async (_req, res) => {
       const imageFile = res.locals.imageFile as ParsedImageFile;
