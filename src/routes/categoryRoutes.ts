@@ -7,6 +7,12 @@ import { Category, type ICategory } from "../models/Category";
 import { CollectionRequest } from "../models/CollectionRequest";
 import { escapeRegex, getPagination, getTotalPages } from "../utils/pagination";
 import {
+  parseBooleanField,
+  parseFiniteNumber,
+  readBody,
+  sendValidationError,
+} from "../utils/routeHelpers";
+import {
   parseImage,
   uploadImage,
   type ParsedImageFile,
@@ -89,15 +95,9 @@ function parseCategoryInput(
   }
 
   if (!partial || body.pricePerKg !== undefined) {
-    const raw = body.pricePerKg;
-    const rawNumber =
-      typeof raw === "number"
-        ? raw
-        : typeof raw === "string" && raw.trim() !== ""
-          ? Number(raw)
-          : Number.NaN;
+    const rawNumber = parseFiniteNumber(body.pricePerKg);
 
-    if (!Number.isFinite(rawNumber)) {
+    if (rawNumber === null) {
       errors.pricePerKg = "Price per kg must be a valid number.";
     } else if (rawNumber < 0) {
       errors.pricePerKg = "Price per kg cannot be negative.";
@@ -107,12 +107,11 @@ function parseCategoryInput(
   }
 
   if (body.active !== undefined) {
-    if (typeof body.active === "boolean") {
-      data.active = body.active;
-    } else if (body.active === "true" || body.active === "false") {
-      data.active = body.active === "true";
-    } else {
+    const active = parseBooleanField(body.active);
+    if (active === null) {
       errors.active = "Active status must be true or false.";
+    } else {
+      data.active = active;
     }
   }
 
@@ -213,15 +212,10 @@ adminCategoryRoutes.post(
   "/",
   parseImage("image", { required: true }),
   async (req, res) => {
-    const body = req.body as Record<string, unknown>;
-    const { data, errors } = parseCategoryInput(body, { partial: false });
+    const { data, errors } = parseCategoryInput(readBody(req.body), { partial: false });
 
     if (Object.keys(errors).length > 0) {
-      res.status(400).json({
-        success: false,
-        message: "Please fix the highlighted fields.",
-        errors,
-      });
+      sendValidationError(res, errors);
       return;
     }
 
@@ -260,15 +254,10 @@ adminCategoryRoutes.patch(
   parseImage("image", { required: false }),
   async (req, res) => {
     const category = res.locals.category as HydratedDocument<ICategory>;
-    const body = req.body as Record<string, unknown>;
-    const { data, errors } = parseCategoryInput(body, { partial: true });
+    const { data, errors } = parseCategoryInput(readBody(req.body), { partial: true });
 
     if (Object.keys(errors).length > 0) {
-      res.status(400).json({
-        success: false,
-        message: "Please fix the highlighted fields.",
-        errors,
-      });
+      sendValidationError(res, errors);
       return;
     }
 

@@ -1,4 +1,4 @@
-import { Router, type RequestHandler, type Response } from "express";
+import { Router, type RequestHandler } from "express";
 import mongoose, { Types, type HydratedDocument } from "mongoose";
 import {
   NOTIFICATION_TYPES,
@@ -24,6 +24,16 @@ import {
   roundWeight,
   validateRecyclingWeights,
 } from "../utils/recycling";
+import { getRecyclingSummary } from "../utils/recyclingSummary";
+import {
+  isDuplicateKeyError,
+  parseBooleanField,
+  parseDateOnly,
+  readBody,
+  sendValidationError,
+  todayDateString,
+} from "../utils/routeHelpers";
+import { isValidCloudinaryImageUrl } from "../utils/uploadImage";
 
 const NAME_MAX = 100;
 const EMAIL_MAX = 254;
@@ -159,10 +169,6 @@ function serializeOperator(user: OperatorRecord, stats: OperatorStats) {
   };
 }
 
-function readBody(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-}
-
 /**
  * Validates operator profile fields on the backend. Every field is optional so
  * the same parser can handle partial updates and active/deactive requests.
@@ -214,33 +220,15 @@ function parseOperatorUpdate(body: Record<string, unknown>): {
   }
 
   if (body.active !== undefined) {
-    if (typeof body.active === "boolean") {
-      data.active = body.active;
-    } else if (body.active === "true" || body.active === "false") {
-      data.active = body.active === "true";
-    } else {
+    const active = parseBooleanField(body.active);
+    if (active === null) {
       errors.active = "Active status must be true or false.";
+    } else {
+      data.active = active;
     }
   }
 
   return { data, errors };
-}
-
-function sendValidationError(res: Response, errors: Record<string, string>): void {
-  res.status(400).json({
-    success: false,
-    message: "Please fix the highlighted fields.",
-    errors,
-  });
-}
-
-function isDuplicateEmailError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === 11000
-  );
 }
 
 // Better Auth keeps sessions and credential accounts in the same database.
@@ -431,7 +419,7 @@ adminOperatorRoutes.patch("/:id", loadOperator, async (req, res) => {
   try {
     await operator.save();
   } catch (error) {
-    if (isDuplicateEmailError(error)) {
+    if (isDuplicateKeyError(error)) {
       sendValidationError(res, {
         email: "An account with this email already exists.",
       });
@@ -637,116 +625,6 @@ operatorRequestRoutes.get("/overview", async (_req, res) => {
   });
 });
 
-function padTwo(value: number): string {
-  return String(value).padStart(2, "0");
-}
-
-function parseDateOnly(value: unknown): Date | null {
-  if (typeof value !== "string") return null;
-  const dateString = value.trim();
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateString);
-  if (!match) return null;
-
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const date = new Date(Date.UTC(year, month - 1, day));
-  if (
-    date.getUTCFullYear() !== year ||
-    date.getUTCMonth() !== month - 1 ||
-    date.getUTCDate() !== day
-  ) {
-    return null;
-  }
-  return date;
-}
-
-function todayDateString(): string {
-  const now = new Date();
-  return `${now.getFullYear()}-${padTwo(now.getMonth() + 1)}-${padTwo(now.getDate())}`;
-}
-
-function isValidCloudinaryImageUrl(value: string): boolean {
-  if (value.length > 500) return false;
-  const cloudName = process.env.CLOUDINARY_CLOUD_NAME ?? "";
-  if (!cloudName) return false;
-
-  try {
-    const url = new URL(value);
-    return (
-      url.protocol === "https:" &&
-      url.hostname === "res.cloudinary.com" &&
-      url.pathname.startsWith(`/${cloudName}/image/upload/`)
-    );
-  } catch {
-    return false;
-  }
-}
-
-function sendOperatorValidationError(
-  res: Response,
-  errors: Record<string, string>
-): void {
-  res.status(400).json({
-    success: false,
-    message: "Please fix the highlighted fields.",
-    errors,
-  });
-}
-
-interface RecyclingSummaryRequest {
-  _id: Types.ObjectId;
-  categories: Array<{ category: Types.ObjectId; name: string }>;
-}
-
-async function buildRecyclingSummary(request: RecyclingSummaryRequest) {
-  const recyclingRecords = await RecyclingRecord.find({ request: request._id })
-    .populate("recyclingCenter", "name")
-    .sort({ createdAt: 1 })
-    .lean();
-
-  const categoryNameById = new Map(
-    request.categories.map((item) => [String(item.category), item.name])
-  );
-  const records = recyclingRecords.map((record) => {
-    const center = record.recyclingCenter as unknown as {
-      _id?: unknown;
-      name?: string;
-    } | null;
-
-    return {
-      _id: String(record._id),
-      category: String(record.category),
-      categoryName:
-        categoryNameById.get(String(record.category)) ?? "Unknown category",
-      actualWeight: record.actualWeight,
-      recyclableWeight: record.recyclableWeight,
-      nonRecyclableWeight: record.nonRecyclableWeight,
-      recyclingCenter: center
-        ? { _id: String(center._id), name: center.name ?? "" }
-        : null,
-      notes: record.notes ?? "",
-      processingStatus: record.processingStatus,
-      createdAt: record.createdAt,
-      updatedAt: record.updatedAt,
-    };
-  });
-
-  return {
-    records,
-    totalRecyclableWeight: roundWeight(
-      records.reduce((sum, record) => sum + record.recyclableWeight, 0)
-    ),
-    totalNonRecyclableWeight: roundWeight(
-      records.reduce((sum, record) => sum + record.nonRecyclableWeight, 0)
-    ),
-    processedCategories: records.filter(
-      (record) => record.processingStatus === PROCESSING_STATUS.PROCESSED
-    ).length,
-    totalCategories: request.categories.length,
-  };
-}
-
 operatorRequestRoutes.get("/", async (req, res) => {
   const auth = res.locals.auth as AuthContext;
   const query = req.query as Record<string, unknown>;
@@ -865,7 +743,7 @@ operatorRequestRoutes.get("/:id", async (req, res) => {
     phone?: string;
   } | null;
   const [recycling, recyclingCenters] = await Promise.all([
-    buildRecyclingSummary(request),
+    getRecyclingSummary(request),
     RecyclingCenter.find({ active: true }).sort({ name: 1 }).select("name").lean(),
   ]);
 
@@ -945,27 +823,25 @@ operatorRequestRoutes.patch("/:id/schedule", async (req, res) => {
     return;
   }
 
-  const body = req.body && typeof req.body === "object"
-    ? (req.body as Record<string, unknown>)
-    : {};
-  const scheduledDate = parseDateOnly(body.scheduledDate);
+  const body = readBody(req.body);
+  const parsedScheduledDate = parseDateOnly(body.scheduledDate);
+  const scheduledDate = parsedScheduledDate?.date ?? null;
   const scheduledTimeSlot =
     typeof body.scheduledTimeSlot === "string"
       ? body.scheduledTimeSlot.trim()
       : "";
   const errors: Record<string, string> = {};
 
-  if (!scheduledDate) {
+  if (!parsedScheduledDate) {
     errors.scheduledDate = "Select a valid confirmed pickup date.";
-  } else if (body.scheduledDate !== todayDateString() &&
-    scheduledDate.getTime() < Date.parse(`${todayDateString()}T00:00:00.000Z`)) {
+  } else if (parsedScheduledDate.dateString < todayDateString()) {
     errors.scheduledDate = "Confirmed pickup date cannot be in the past.";
   }
   if (!(TIME_SLOTS as readonly string[]).includes(scheduledTimeSlot)) {
     errors.scheduledTimeSlot = "Select an approved pickup time slot.";
   }
   if (Object.keys(errors).length > 0) {
-    sendOperatorValidationError(res, errors);
+    sendValidationError(res, errors);
     return;
   }
 
@@ -1045,10 +921,8 @@ operatorRequestRoutes.patch("/:id/collect", async (req, res) => {
     return;
   }
 
-  const body = req.body && typeof req.body === "object"
-    ? (req.body as Record<string, unknown>)
-    : {};
-  const collectionDate = parseDateOnly(body.collectionDate);
+  const body = readBody(req.body);
+  const collectionDate = parseDateOnly(body.collectionDate)?.date ?? null;
   const errors: Record<string, string> = {};
   if (!collectionDate) {
     errors.collectionDate = "Select a valid collection date.";
@@ -1144,7 +1018,7 @@ operatorRequestRoutes.patch("/:id/collect", async (req, res) => {
   }
 
   if (Object.keys(errors).length > 0) {
-    sendOperatorValidationError(res, errors);
+    sendValidationError(res, errors);
     return;
   }
 
@@ -1301,15 +1175,6 @@ operatorRequestRoutes.patch("/:id/confirm-fee", async (req, res) => {
   });
 });
 
-function isDuplicateKeyError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === 11000
-  );
-}
-
 operatorRequestRoutes.patch("/:id/recycling", async (req, res) => {
   const auth = res.locals.auth as AuthContext;
   const id = req.params.id;
@@ -1337,10 +1202,7 @@ operatorRequestRoutes.patch("/:id/recycling", async (req, res) => {
     return;
   }
 
-  const body =
-    req.body && typeof req.body === "object"
-      ? (req.body as Record<string, unknown>)
-      : {};
+  const body = readBody(req.body);
   const errors: Record<string, string> = {};
 
   const categoryId =
@@ -1419,7 +1281,7 @@ operatorRequestRoutes.patch("/:id/recycling", async (req, res) => {
   }
 
   if (Object.keys(errors).length > 0) {
-    sendOperatorValidationError(res, errors);
+    sendValidationError(res, errors);
     return;
   }
 
@@ -1468,7 +1330,7 @@ operatorRequestRoutes.patch("/:id/recycling", async (req, res) => {
     throw error;
   }
 
-  const summary = await buildRecyclingSummary(request);
+  const summary = await getRecyclingSummary(request);
   const savedRecord =
     summary.records.find((item) => item.category === String(categoryObjectId)) ??
     null;

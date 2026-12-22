@@ -7,6 +7,7 @@ import {
   generateWasteAssistantReply,
 } from "../services/aiService";
 import { validateChatMessages } from "../utils/aiChat";
+import { readBody } from "../utils/routeHelpers";
 
 // AI Waste Management Assistant is only for logged-in Customers (OQ-06).
 export const aiRoutes = Router();
@@ -14,7 +15,7 @@ export const aiRoutes = Router();
 aiRoutes.use(requireAuth, requireRole(ROLES.CUSTOMER));
 
 aiRoutes.post("/chat", async (req, res) => {
-  const body = (req.body ?? {}) as Record<string, unknown>;
+  const body = readBody(req.body);
   const validation = validateChatMessages(body.messages);
 
   if (validation.error) {

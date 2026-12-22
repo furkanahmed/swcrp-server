@@ -83,6 +83,26 @@ export function parseImage(
   };
 }
 
+// Image URLs saved by routes must point to this platform's Cloudinary account
+// (the same check is used for waste images and collection proof images).
+export function isValidCloudinaryImageUrl(value: string): boolean {
+  if (value.length > 500) return false;
+
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME ?? "";
+  if (!cloudName) return false;
+
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === "https:" &&
+      url.hostname === "res.cloudinary.com" &&
+      url.pathname.startsWith(`/${cloudName}/image/upload/`)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Step 2 of the shared upload flow: upload a validated image file to
  * Cloudinary. Every feature (categories, profiles, waste images, proof images)

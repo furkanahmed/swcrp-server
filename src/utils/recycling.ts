@@ -4,21 +4,13 @@ import {
   type ProcessingStatus,
 } from "../constants";
 import { ACTUAL_WEIGHT_MAX } from "./finalFee";
+import { parseFiniteNumber } from "./routeHelpers";
 
 export const RECYCLING_NOTES_MAX = 500;
 export const WEIGHT_TOLERANCE = 1e-9;
 
 export function roundWeight(value: number): number {
   return Math.round((value + Number.EPSILON) * 1000) / 1000;
-}
-
-export function parseRecyclingWeight(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value.trim() !== "") {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
 }
 
 export function isValidRecyclingStatus(value: unknown): value is ProcessingStatus {
@@ -55,8 +47,8 @@ export function validateRecyclingWeights(input: {
     };
   }
 
-  const recyclable = parseRecyclingWeight(input.recyclableWeight);
-  const nonRecyclable = parseRecyclingWeight(input.nonRecyclableWeight);
+  const recyclable = parseFiniteNumber(input.recyclableWeight);
+  const nonRecyclable = parseFiniteNumber(input.nonRecyclableWeight);
   if (recyclable === null || nonRecyclable === null) {
     return {
       recyclableWeight: null,

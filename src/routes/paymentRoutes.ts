@@ -28,6 +28,7 @@ import {
   isPaidCheckoutSession,
   toStripeAmount,
 } from "../utils/payment";
+import { readBody } from "../utils/routeHelpers";
 
 interface PaymentLike {
   _id: unknown;
@@ -81,12 +82,6 @@ function serializePayment(payment: PaymentLike) {
     createdAt: payment.createdAt,
     updatedAt: payment.updatedAt,
   };
-}
-
-function getBody(req: Request): Record<string, unknown> {
-  return req.body && typeof req.body === "object"
-    ? (req.body as Record<string, unknown>)
-    : {};
 }
 
 function isStripeResourceMissing(error: unknown): boolean {
@@ -144,7 +139,7 @@ paymentRoutes.use(requireAuth, requireRole(ROLES.CUSTOMER));
 // final fee is ready. The amount always comes from the saved finalFee.
 paymentRoutes.post("/checkout", async (req, res) => {
   const auth = res.locals.auth as AuthContext;
-  const body = getBody(req);
+  const body = readBody(req.body);
   const requestId = typeof body.requestId === "string" ? body.requestId.trim() : "";
 
   if (!mongoose.isValidObjectId(requestId)) {
@@ -350,7 +345,7 @@ paymentRoutes.post("/checkout", async (req, res) => {
 // only supplies the session id; it can never mark a payment as paid.
 paymentRoutes.post("/verify", async (req, res) => {
   const auth = res.locals.auth as AuthContext;
-  const body = getBody(req);
+  const body = readBody(req.body);
   const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
 
   if (!sessionId) {
@@ -537,7 +532,7 @@ paymentRoutes.post("/verify", async (req, res) => {
 // attempt is never changed here.
 paymentRoutes.post("/cancel", async (req, res) => {
   const auth = res.locals.auth as AuthContext;
-  const body = getBody(req);
+  const body = readBody(req.body);
   const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
 
   if (!sessionId) {

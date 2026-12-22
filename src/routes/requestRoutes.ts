@@ -1,10 +1,9 @@
-import { Router, type RequestHandler, type Response } from "express";
+import { Router, type RequestHandler } from "express";
 import mongoose, { type HydratedDocument } from "mongoose";
 import {
   CANCELLABLE_STATUSES,
   NOTIFICATION_TYPES,
   PAYMENT_STATUS,
-  PROCESSING_STATUS,
   REQUEST_STATUS,
   REQUEST_STATUS_VALUES,
   ROLES,
@@ -22,11 +21,21 @@ import {
 } from "../models/CollectionRequest";
 import { RecyclingRecord } from "../models/RecyclingRecord";
 import { Payment } from "../models/Payment";
-import "../models/RecyclingCenter";
 import { User } from "../models/User";
 import { generateRequestNumber } from "../utils/generateRequestNumber";
 import { notify } from "../utils/notify";
 import { escapeRegex, getPagination, getTotalPages } from "../utils/pagination";
+import { roundWeight } from "../utils/recycling";
+import { getRecyclingSummary } from "../utils/recyclingSummary";
+import {
+  isDuplicateKeyError,
+  parseDateOnly,
+  parseFiniteNumber,
+  readBody,
+  sendValidationError,
+  todayDateString,
+} from "../utils/routeHelpers";
+import { isValidCloudinaryImageUrl } from "../utils/uploadImage";
 
 const PICKUP_ADDRESS_MAX = 300;
 const CATEGORY_DESCRIPTION_MAX = 500;
@@ -55,78 +64,6 @@ interface RequestInput {
 interface ParsedRequestInput {
   data: RequestInput | null;
   errors: Record<string, string>;
-}
-
-function sendValidationError(res: Response, errors: Record<string, string>): void {
-  res.status(400).json({
-    success: false,
-    message: "Please fix the highlighted fields.",
-    errors,
-  });
-}
-
-function parseFiniteNumber(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value.trim() !== "") {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
-function isValidCloudinaryImageUrl(value: string): boolean {
-  if (value.length > 500) return false;
-
-  const cloudName = process.env.CLOUDINARY_CLOUD_NAME ?? "";
-  if (!cloudName) return false;
-
-  try {
-    const url = new URL(value);
-    return (
-      url.protocol === "https:" &&
-      url.hostname === "res.cloudinary.com" &&
-      url.pathname.startsWith(`/${cloudName}/image/upload/`)
-    );
-  } catch {
-    return false;
-  }
-}
-
-function padTwo(value: number): string {
-  return String(value).padStart(2, "0");
-}
-
-function roundWeight(value: number): number {
-  return Math.round((value + Number.EPSILON) * 1000) / 1000;
-}
-
-function todayDateString(): string {
-  const now = new Date();
-  return `${now.getFullYear()}-${padTwo(now.getMonth() + 1)}-${padTwo(now.getDate())}`;
-}
-
-// Date-only pickup dates are stored at UTC midnight and compared as YYYY-MM-DD
-// strings, so the calendar date does not shift because of a timezone offset.
-function parsePickupDate(value: unknown): { dateString: string; date: Date } | null {
-  if (typeof value !== "string") return null;
-  const dateString = value.trim();
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateString);
-  if (!match) return null;
-
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const date = new Date(Date.UTC(year, month - 1, day));
-
-  if (
-    date.getUTCFullYear() !== year ||
-    date.getUTCMonth() !== month - 1 ||
-    date.getUTCDate() !== day
-  ) {
-    return null;
-  }
-
-  return { dateString, date };
 }
 
 function parseRequestInput(body: Record<string, unknown>): ParsedRequestInput {
@@ -223,7 +160,7 @@ function parseRequestInput(body: Record<string, unknown>): ParsedRequestInput {
     errors.pickupAddress = `Pickup address must be ${PICKUP_ADDRESS_MAX} characters or less.`;
   }
 
-  const parsedDate = parsePickupDate(body.preferredDate);
+  const parsedDate = parseDateOnly(body.preferredDate);
   if (!parsedDate) {
     errors.preferredDate = "Choose a valid preferred pickup date.";
   } else if (parsedDate.dateString < todayDateString()) {
@@ -266,15 +203,6 @@ function parseRequestInput(body: Record<string, unknown>): ParsedRequestInput {
     },
     errors,
   };
-}
-
-function isDuplicateKeyError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === 11000
-  );
 }
 
 function serializeRequest(request: HydratedDocument<ICollectionRequest>) {
@@ -511,35 +439,18 @@ requestRoutes.get("/", async (req, res) => {
 requestRoutes.get("/:id", loadOwnedRequest, async (_req, res) => {
   const request = res.locals.request as HydratedDocument<ICollectionRequest>;
 
-  const [operator, recyclingRecords] = await Promise.all([
+  const [operator, recyclingSummary] = await Promise.all([
     request.assignedOperator
       ? User.findById(request.assignedOperator).select("name email phone").lean()
       : Promise.resolve(null),
-    RecyclingRecord.find({ request: request._id })
-      .populate("recyclingCenter", "name")
-      .sort({ createdAt: 1 })
-      .lean(),
+    getRecyclingSummary(request),
   ]);
 
-  const categoryNameById = new Map(
-    request.categories.map((item) => [String(item.category), item.name])
-  );
-  const records = recyclingRecords.map((record) => {
-    const center = record.recyclingCenter as unknown as { name?: string } | null;
-    return {
-      _id: String(record._id),
-      category: String(record.category),
-      categoryName: categoryNameById.get(String(record.category)) ?? "Unknown category",
-      actualWeight: record.actualWeight,
-      recyclableWeight: record.recyclableWeight,
-      nonRecyclableWeight: record.nonRecyclableWeight,
-      recyclingCenter: center?.name ?? "",
-      notes: record.notes ?? "",
-      processingStatus: record.processingStatus,
-      createdAt: record.createdAt,
-      updatedAt: record.updatedAt,
-    };
-  });
+  // Customer and Admin views show the recycling center name as plain text.
+  const records = recyclingSummary.records.map((record) => ({
+    ...record,
+    recyclingCenter: record.recyclingCenter?.name ?? "",
+  }));
 
   const hasActualWeight = request.categories.some(
     (item) => item.actualWeight !== undefined && item.actualWeight !== null
@@ -603,16 +514,10 @@ requestRoutes.get("/:id", loadOwnedRequest, async (_req, res) => {
       })),
       recycling: {
         records,
-        totalRecyclableWeight: roundWeight(
-          records.reduce((sum, record) => sum + record.recyclableWeight, 0)
-        ),
-        totalNonRecyclableWeight: roundWeight(
-          records.reduce((sum, record) => sum + record.nonRecyclableWeight, 0)
-        ),
-        processedCategories: records.filter(
-          (record) => record.processingStatus === PROCESSING_STATUS.PROCESSED
-        ).length,
-        totalCategories: request.categories.length,
+        totalRecyclableWeight: recyclingSummary.totalRecyclableWeight,
+        totalNonRecyclableWeight: recyclingSummary.totalNonRecyclableWeight,
+        processedCategories: recyclingSummary.processedCategories,
+        totalCategories: recyclingSummary.totalCategories,
       },
       createdAt: request.createdAt,
       updatedAt: request.updatedAt,
@@ -671,9 +576,7 @@ requestRoutes.patch("/:id/cancel", loadOwnedRequest, async (_req, res) => {
 
 requestRoutes.post("/", async (req, res) => {
   const auth = res.locals.auth as AuthContext;
-  const body =
-    req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
-  const { data, errors } = parseRequestInput(body);
+  const { data, errors } = parseRequestInput(readBody(req.body));
 
   if (!data) {
     sendValidationError(res, errors);
@@ -1174,37 +1077,19 @@ adminRequestRoutes.get("/", async (req, res) => {
 
 adminRequestRoutes.get("/:id", loadAdminRequest, async (_req, res) => {
   const request = res.locals.request as HydratedDocument<ICollectionRequest>;
-  const [customer, operator, payment, recyclingRecords] = await Promise.all([
+  const [customer, operator, payment, recyclingSummary] = await Promise.all([
     User.findById(request.customer).select("name email phone").lean(),
     request.assignedOperator
       ? User.findById(request.assignedOperator).select("name email phone active").lean()
       : Promise.resolve(null),
     Payment.findOne({ request: request._id }).sort({ createdAt: -1 }).lean(),
-    RecyclingRecord.find({ request: request._id })
-      .populate("recyclingCenter", "name")
-      .sort({ createdAt: 1 })
-      .lean(),
+    getRecyclingSummary(request),
   ]);
 
-  const categoryNameById = new Map(
-    request.categories.map((item) => [String(item.category), item.name])
-  );
-  const recycling = recyclingRecords.map((record) => {
-    const center = record.recyclingCenter as unknown as { name?: string } | null;
-    return {
-      _id: String(record._id),
-      category: String(record.category),
-      categoryName: categoryNameById.get(String(record.category)) ?? "Unknown category",
-      actualWeight: record.actualWeight,
-      recyclableWeight: record.recyclableWeight,
-      nonRecyclableWeight: record.nonRecyclableWeight,
-      recyclingCenter: center?.name ?? "",
-      notes: record.notes ?? "",
-      processingStatus: record.processingStatus,
-      createdAt: record.createdAt,
-      updatedAt: record.updatedAt,
-    };
-  });
+  const recycling = recyclingSummary.records.map((record) => ({
+    ...record,
+    recyclingCenter: record.recyclingCenter?.name ?? "",
+  }));
 
   res.json({
     success: true,
@@ -1285,12 +1170,8 @@ adminRequestRoutes.get("/:id", loadAdminRequest, async (_req, res) => {
         : null,
       recycling: {
         records: recycling,
-        totalRecyclableWeight: roundWeight(
-          recycling.reduce((sum, record) => sum + record.recyclableWeight, 0)
-        ),
-        totalNonRecyclableWeight: roundWeight(
-          recycling.reduce((sum, record) => sum + record.nonRecyclableWeight, 0)
-        ),
+        totalRecyclableWeight: recyclingSummary.totalRecyclableWeight,
+        totalNonRecyclableWeight: recyclingSummary.totalNonRecyclableWeight,
       },
       createdAt: request.createdAt,
       updatedAt: request.updatedAt,

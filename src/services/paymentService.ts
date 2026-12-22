@@ -9,6 +9,7 @@ import {
   getStripeTransactionId,
   isPaidCheckoutSession,
 } from "../utils/payment";
+import { isDuplicateKeyError } from "../utils/routeHelpers";
 
 export type FulfillmentStatus =
   | "paid"
@@ -18,15 +19,6 @@ export type FulfillmentStatus =
   | "not_eligible"
   | "mismatch"
   | "not_found";
-
-function isDuplicateKeyError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === 11000
-  );
-}
 
 /**
  * Marks a pending payment attempt as failed and leaves the request waiting for

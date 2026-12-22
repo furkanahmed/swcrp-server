@@ -3,6 +3,7 @@ import { ROLES } from "../constants";
 import { requireAuth, type AuthContext } from "../middleware/auth";
 import { requireRole } from "../middleware/requireRole";
 import { User } from "../models/User";
+import { readBody } from "../utils/routeHelpers";
 
 const NAME_MIN = 2;
 const NAME_MAX = 100;
@@ -31,7 +32,7 @@ profileRoutes.get("/", (_req, res) => {
 
 profileRoutes.patch("/", async (req, res) => {
   const auth = res.locals.auth as AuthContext;
-  const body = (req.body ?? {}) as Record<string, unknown>;
+  const body = readBody(req.body);
   const errors: Record<string, string> = {};
 
   const name = typeof body.name === "string" ? body.name.trim() : "";

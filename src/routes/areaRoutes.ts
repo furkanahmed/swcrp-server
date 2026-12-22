@@ -1,4 +1,4 @@
-import { Router, type RequestHandler, type Response } from "express";
+import { Router, type RequestHandler } from "express";
 import mongoose, { type HydratedDocument } from "mongoose";
 import { ROLES } from "../constants";
 import { requireAuth } from "../middleware/auth";
@@ -6,6 +6,11 @@ import { requireRole } from "../middleware/requireRole";
 import { Area, type IArea } from "../models/Area";
 import { CollectionRequest } from "../models/CollectionRequest";
 import { escapeRegex, getPagination, getTotalPages } from "../utils/pagination";
+import {
+  parseBooleanField,
+  readBody,
+  sendValidationError,
+} from "../utils/routeHelpers";
 
 interface AreaData {
   name?: string;
@@ -70,28 +75,15 @@ function parseAreaInput(
   }
 
   if (body.active !== undefined) {
-    if (typeof body.active === "boolean") {
-      data.active = body.active;
-    } else if (body.active === "true" || body.active === "false") {
-      data.active = body.active === "true";
-    } else {
+    const active = parseBooleanField(body.active);
+    if (active === null) {
       errors.active = "Active status must be true or false.";
+    } else {
+      data.active = active;
     }
   }
 
   return { data, errors };
-}
-
-function readBody(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-}
-
-function sendValidationError(res: Response, errors: Record<string, string>): void {
-  res.status(400).json({
-    success: false,
-    message: "Please fix the highlighted fields.",
-    errors,
-  });
 }
 
 // ---------- Public: active service areas only (used by new customer requests) ----------

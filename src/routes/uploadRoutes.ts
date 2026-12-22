@@ -8,85 +8,57 @@ import {
   type ParsedImageFile,
 } from "../utils/uploadImage";
 
-const WASTE_IMAGE_FOLDER = "swcrp/waste";
-const PROFILE_IMAGE_FOLDER = "swcrp/profiles";
-const COLLECTION_PROOF_FOLDER = "swcrp/collection-proof";
+// All image upload endpoints do the same work: check the role, parse one image
+// (JPG/PNG/WebP max 5 MB) and store it in its own Cloudinary folder.
+const UPLOAD_ROUTES = [
+  {
+    path: "/waste-image",
+    role: ROLES.CUSTOMER,
+    folder: "swcrp/waste",
+    successMessage: "Waste image uploaded successfully.",
+    logLabel: "Waste image upload failed:",
+  },
+  {
+    path: "/profile-image",
+    role: ROLES.CUSTOMER,
+    folder: "swcrp/profiles",
+    successMessage: "Profile image uploaded successfully.",
+    logLabel: "Profile image upload failed:",
+  },
+  {
+    path: "/collection-proof",
+    role: ROLES.OPERATOR,
+    folder: "swcrp/collection-proof",
+    successMessage: "Collection proof uploaded successfully.",
+    logLabel: "Collection proof upload failed:",
+  },
+];
 
 export const uploadRoutes = Router();
 
-// Customers upload optional waste images here; request creation then accepts
-// only image URLs that belong to this platform's Cloudinary account.
-uploadRoutes.post(
-  "/waste-image",
-  requireAuth,
-  requireRole(ROLES.CUSTOMER),
-  parseImage("image", { required: true }),
-  async (_req, res) => {
-    const imageFile = res.locals.imageFile as ParsedImageFile;
+for (const route of UPLOAD_ROUTES) {
+  uploadRoutes.post(
+    route.path,
+    requireAuth,
+    requireRole(route.role),
+    parseImage("image", { required: true }),
+    async (_req, res) => {
+      const imageFile = res.locals.imageFile as ParsedImageFile;
 
-    try {
-      const uploaded = await uploadImage(imageFile, WASTE_IMAGE_FOLDER);
-      res.status(201).json({
-        success: true,
-        message: "Waste image uploaded successfully.",
-        url: uploaded.url,
-      });
-    } catch (error) {
-      console.error("Waste image upload failed:", error);
-      res.status(502).json({
-        success: false,
-        message: "Image upload failed. Please try again.",
-      });
+      try {
+        const uploaded = await uploadImage(imageFile, route.folder);
+        res.status(201).json({
+          success: true,
+          message: route.successMessage,
+          url: uploaded.url,
+        });
+      } catch (error) {
+        console.error(route.logLabel, error);
+        res.status(502).json({
+          success: false,
+          message: "Image upload failed. Please try again.",
+        });
+      }
     }
-  }
-);
-
-uploadRoutes.post(
-  "/profile-image",
-  requireAuth,
-  requireRole(ROLES.CUSTOMER),
-  parseImage("image", { required: true }),
-  async (_req, res) => {
-    const imageFile = res.locals.imageFile as ParsedImageFile;
-
-    try {
-      const uploaded = await uploadImage(imageFile, PROFILE_IMAGE_FOLDER);
-      res.status(201).json({
-        success: true,
-        message: "Profile image uploaded successfully.",
-        url: uploaded.url,
-      });
-    } catch (error) {
-      console.error("Profile image upload failed:", error);
-      res.status(502).json({
-        success: false,
-        message: "Image upload failed. Please try again.",
-      });
-    }
-  }
-);
-
-uploadRoutes.post(
-  "/collection-proof",
-  requireAuth,
-  requireRole(ROLES.OPERATOR),
-  parseImage("image", { required: true }),
-  async (_req, res) => {
-    const imageFile = res.locals.imageFile as ParsedImageFile;
-
-    try {
-      const uploaded = await uploadImage(imageFile, COLLECTION_PROOF_FOLDER);
-      res.status(201).json({
-        success: true,
-        message: "Collection proof uploaded successfully.",
-        url: uploaded.url,
-      });
-    } catch (error) {
-      console.error("Collection proof upload failed:", error);
-      res.status(502).json({
-        success: false,
-        message: "Image upload failed. Please try again.",
-      });
-    }
-  }
-);
+  );
+}
